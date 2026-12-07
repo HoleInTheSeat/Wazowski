@@ -225,6 +225,15 @@ enum SplitButton {
     Split(SplitDir),
 }
 
+/// Live tab drag-to-reorder state. Tracked ourselves (keyed by tab id) rather
+/// than via egui's per-widget drag, which drops when the tab reorders out from
+/// under the pointer. `offset` is the x-distance from the pointer to the tab's
+/// center at grab time, so the floating copy tracks the cursor without jumping.
+struct TabDrag {
+    id: u64,
+    offset: f32,
+}
+
 /// The tmux prefix-chord buttons shown (left of split/broadcast) while attached
 /// to a tmux session, in left-to-right order: (button label, the key sent after
 /// the prefix, tooltip). Each sends the prefix + key to your own client.
@@ -1436,6 +1445,8 @@ pub struct App {
     /// Measured width (points) of the icon rail, so the collapsed pane can size
     /// to it with equal padding on both sides.
     rail_w: f32,
+    /// Live tab drag-reorder state, while a tab is being dragged in the strip.
+    tab_drag: Option<TabDrag>,
     /// Master password remembered for "Paste password" this session (when the
     /// user ticked "Remember for this session"). Not persisted; cleared on quit.
     paste_pw_master: Option<String>,
@@ -1864,6 +1875,7 @@ impl App {
             panel_w: 240.0,
             pane_chrome: 58.0,
             rail_w: 40.0,
+            tab_drag: None,
         };
         app.migrate_servers_one_per_kind();
         apply_visuals(ctx, app.dark_mode);
@@ -6831,6 +6843,20 @@ impl App {
         Ok(())
     }
 
+    /// Moves the tab at `from` to insertion slot `to` in the current ordering
+    /// (a slot in `0..=len`), and keeps the moved tab active. Tabs reference each
+    /// other by id, not index, so reordering the `Vec` is safe.
+    fn move_tab(&mut self, from: usize, to: usize) {
+        if from >= self.tabs.len() {
+            return;
+        }
+        let tab = self.tabs.remove(from);
+        // Removing `from` shifts every later slot down by one.
+        let ins = (if to > from { to - 1 } else { to }).min(self.tabs.len());
+        self.tabs.insert(ins, tab);
+        self.active = ins;
+    }
+
     fn tab_strip(&mut self, ui: &mut egui::Ui) {
         let mut close = None;
         let mut pane_action: Option<SplitButton> = None;
@@ -6869,6 +6895,9 @@ impl App {
                 }
             })
             .collect();
+        // Stable tab ids, so drag-reordering can keep the right tab active and
+        // give each tab a drag id that doesn't shift as tabs move.
+        let tab_ids: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
         let serial_baud = self.active_serial_baud();
         let (show_split, has_multiple_panes) = match self.tabs.get(self.active).map(|t| &t.content) {
             Some(TabContent::Terminal(p)) => (true, p.count() > 1),
@@ -6888,6 +6917,15 @@ impl App {
         };
         let mut remote_op: Option<RemoteOp> = None;
         let mut clicked_tab = None;
+        // A drag-to-reorder of the tab strip, applied after the UI pass: (from, to)
+        // where `to` is the insertion slot in the current ordering.
+        let mut reorder: Option<(usize, usize)> = None;
+        // Live tab-drag state, read before the closures (which can't borrow self)
+        // and committed after.
+        let drag_id: Option<u64> = self.tab_drag.as_ref().map(|d| d.id);
+        let drag_offset: f32 = self.tab_drag.as_ref().map_or(0.0, |d| d.offset);
+        let mut start_drag: Option<(u64, f32)> = None; // (tab id, pointer→center offset)
+        let mut end_drag = false;
         let mut new_shell = false;
         // The new-shell "+" only makes sense where the tab area is showing; in the
         // full-area rail views (Settings / Tools / Vault) the tabs are hidden.
@@ -6909,10 +6947,39 @@ impl App {
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
+                            // Tab rects (index-aligned), for computing where a
+                            // dragged tab should drop.
+                            let mut tab_rects: Vec<egui::Rect> = Vec::with_capacity(labels.len());
                             for (i, label) in labels.iter().enumerate() {
-                                let resp = ui.selectable_label(i == active, label);
-                                if resp.clicked() {
+                                // The tab being dragged is faded to a placeholder; a
+                                // floating copy is painted at the cursor below.
+                                let is_dragged = drag_id == Some(tab_ids[i]);
+                                ui.scope(|ui| {
+                                if is_dragged {
+                                    ui.set_opacity(0.35);
+                                }
+                                // A selectable tab that also senses dragging, so it
+                                // can be clicked to switch *and* dragged to reorder.
+                                // Keyed by stable tab id so the drag id is steady.
+                                let resp = ui
+                                    .push_id(tab_ids[i], |ui| {
+                                        ui.add(
+                                            egui::Button::selectable(i == active, label.as_str())
+                                                .sense(egui::Sense::click_and_drag()),
+                                        )
+                                    })
+                                    .inner;
+                                tab_rects.push(resp.rect);
+                                // Ignore clicks while a drag is in progress so the
+                                // release doesn't select a tab.
+                                if resp.clicked() && drag_id.is_none() {
                                     clicked_tab = Some(i);
+                                }
+                                if resp.drag_started() && drag_id.is_none() {
+                                    let press_x = ui
+                                        .input(|inp| inp.pointer.press_origin().map(|p| p.x))
+                                        .unwrap_or(resp.rect.center().x);
+                                    start_drag = Some((tab_ids[i], resp.rect.center().x - press_x));
                                 }
                                 delayed_tooltip(ui, &resp, &hints[i]);
                                 resp.context_menu(|ui| {
@@ -6958,6 +7025,43 @@ impl App {
                                     close = Some(i);
                                 }
                                 ui.separator();
+                                });
+                            }
+                            // While a tab is being dragged (tracked by id in
+                            // self.tab_drag, so it survives the live reorder), move it
+                            // to the slot under the cursor each frame so the other tabs
+                            // shift aside, and paint a floating copy that follows the
+                            // pointer smoothly. The drag ends when the button is up.
+                            if let Some(did) = drag_id {
+                                let didx = tab_ids.iter().position(|&id| id == did);
+                                let px = ui.input(|inp| inp.pointer.latest_pos().map(|p| p.x));
+                                if let (Some(didx), Some(px)) = (didx, px) {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                                    let slot = tab_rects.iter().filter(|r| r.center().x < px).count();
+                                    if slot != didx && slot != didx + 1 {
+                                        reorder = Some((didx, slot));
+                                    }
+                                    if let Some(&rect) = tab_rects.get(didx) {
+                                        let ghost = egui::Rect::from_center_size(
+                                            egui::pos2(px + drag_offset, rect.center().y),
+                                            rect.size(),
+                                        );
+                                        let fill = ui.visuals().selection.bg_fill;
+                                        let text_color = ui.visuals().strong_text_color();
+                                        let font = egui::TextStyle::Button.resolve(ui.style());
+                                        ui.painter().rect_filled(ghost, 4.0, fill);
+                                        ui.painter().text(
+                                            ghost.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            &labels[didx],
+                                            font,
+                                            text_color,
+                                        );
+                                    }
+                                }
+                                if !ui.input(|inp| inp.pointer.primary_down()) {
+                                    end_drag = true;
+                                }
                             }
                             // New-tab button at the end of the tab list (only where
                             // the tab area is visible, not in Settings/Tools/Vault).
@@ -7081,10 +7185,24 @@ impl App {
         if let Some(key) = chord {
             self.send_tmux_chord(key);
         }
-        if let Some(i) = clicked_tab {
+        if let Some((id, offset)) = start_drag {
+            self.tab_drag = Some(TabDrag { id, offset });
+            // Grabbing a tab selects it.
+            if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
+                self.active = i;
+                self.leave_overlay_view();
+            }
+        }
+        if let Some((from, to)) = reorder {
+            self.move_tab(from, to);
+            self.leave_overlay_view();
+        } else if let Some(i) = clicked_tab {
             self.active = i;
             // Leave a full-area rail view so the clicked tab is shown.
             self.leave_overlay_view();
+        }
+        if end_drag {
+            self.tab_drag = None;
         }
         if new_shell {
             self.leave_overlay_view();
