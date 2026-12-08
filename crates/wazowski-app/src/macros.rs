@@ -133,6 +133,24 @@ impl MacroStore {
         let text = toml::to_string_pretty(&file).context("could not serialize macros")?;
         fs::write(path, text).with_context(|| format!("could not write {}", path.display()))
     }
+
+    /// Writes all macros to `path` as a standalone macros file (plain TOML). The
+    /// steps are stored verbatim, so the file is not encrypted.
+    pub fn export_to(&self, path: &std::path::Path) -> Result<()> {
+        let file = MacrosFile { macros: self.macros.clone() };
+        let text = toml::to_string_pretty(&file).context("could not serialize macros")?;
+        fs::write(path, text).with_context(|| format!("could not write {}", path.display()))
+    }
+
+    /// Reads macros from a standalone macros file at `path` (does not modify the
+    /// store — the caller decides how to merge them in).
+    pub fn import_from(path: &std::path::Path) -> Result<Vec<Macro>> {
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("could not read {}", path.display()))?;
+        let file: MacrosFile = toml::from_str(&text)
+            .with_context(|| format!("could not parse {}", path.display()))?;
+        Ok(file.macros)
+    }
 }
 
 /// Translates a key chord like `Ctrl+C`, `Enter`, or `Up` into the bytes a

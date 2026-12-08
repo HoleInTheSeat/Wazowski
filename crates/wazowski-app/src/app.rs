@@ -746,6 +746,8 @@ enum Dialog {
     MacroEdit(MacroForm),
     /// Confirm running a macro, showing its steps and where they go.
     ConfirmMacro { index: usize, target: MacroTarget },
+    /// Warn that exporting macros writes plain, unencrypted text before saving.
+    ConfirmExportMacros,
     /// Program info and links.
     About,
     /// Prompt for a username/password at connect time.
@@ -5594,6 +5596,8 @@ impl App {
             Duplicate(usize),
             Delete(usize),
             New,
+            Import,
+            Export,
         }
         let mut act = None;
         let header_w = ui
@@ -5601,6 +5605,12 @@ impl App {
                 ui.heading("Macros");
                 if ui.small_button(icons::PLUS).on_hover_text("New macro").clicked() {
                     act = Some(Act::New);
+                }
+                if ui.small_button(icons::IMPORT).on_hover_text("Import macros…").clicked() {
+                    act = Some(Act::Import);
+                }
+                if ui.small_button(icons::EXPORT).on_hover_text("Export macros…").clicked() {
+                    act = Some(Act::Export);
                 }
             })
             .response
@@ -5703,7 +5713,32 @@ impl App {
                     error: None,
                 });
             }
+            Some(Act::Import) => self.import_macros(),
+            Some(Act::Export) => self.dialog = Dialog::ConfirmExportMacros,
             None => {}
+        }
+    }
+
+    /// Picks a macros `.toml` file and appends its macros to the store.
+    fn import_macros(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Import macros")
+            .add_filter("TOML", &["toml"])
+            .pick_file()
+        else {
+            return;
+        };
+        match MacroStore::import_from(&path) {
+            Ok(mut imported) => {
+                let n = imported.len();
+                self.macros.macros.append(&mut imported);
+                self.save_macros();
+                self.dialog = Dialog::Notice {
+                    title: "Macros imported".into(),
+                    body: format!("Added {n} macro(s) from:\n{}", path.display()),
+                };
+            }
+            Err(e) => self.error = Some(format!("Import failed: {e:#}")),
         }
     }
 
@@ -9296,6 +9331,7 @@ impl App {
             Dialog::DropMenu { .. } => self.show_drop_menu(ctx),
             Dialog::MacroEdit(_) => self.show_macro_edit(ctx),
             Dialog::ConfirmMacro { .. } => self.show_confirm_macro(ctx),
+            Dialog::ConfirmExportMacros => self.show_confirm_export_macros(ctx),
             Dialog::About => self.show_about(ctx),
             Dialog::ConnectCreds(_) => self.show_connect_creds(ctx),
             Dialog::BulkStyle { .. } => self.show_bulk_style(ctx),
@@ -9908,6 +9944,63 @@ impl App {
     }
 
     /// Confirms a macro run, listing its steps and the target, before playing it.
+    /// Warns that a macro export is plain, unencrypted text (and may contain
+    /// secrets the user typed into steps) before opening the save dialog.
+    fn show_confirm_export_macros(&mut self, ctx: &egui::Context) {
+        let mut export = false;
+        let mut cancel = false;
+        egui::Modal::new(egui::Id::unique("confirm-export-macros")).show(ctx, |ui| {
+            ui.set_width(390.0);
+            ui.heading(
+                RichText::new(format!("{} Export macros", icons::WARNING))
+                    .color(Color32::from_rgb(220, 180, 80)),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                "Macros are exported as plain, unencrypted TOML — every step's typed text is \
+                 saved as-is.",
+            );
+            ui.label(
+                RichText::new(
+                    "Make sure no macro contains passwords, tokens, or other sensitive \
+                     information before sharing the file.",
+                )
+                .strong(),
+            );
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.button(format!("{}  Export…", icons::EXPORT)).clicked() {
+                    export = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if export {
+            self.dialog = Dialog::None;
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("Export macros")
+                .set_file_name("wazowski-macros.toml")
+                .add_filter("TOML", &["toml"])
+                .save_file()
+            {
+                match self.macros.export_to(&path) {
+                    Ok(()) => {
+                        self.dialog = Dialog::Notice {
+                            title: "Macros exported".into(),
+                            body: format!("Saved your macros to:\n{}", path.display()),
+                        };
+                    }
+                    Err(e) => self.error = Some(format!("Export failed: {e:#}")),
+                }
+            }
+        }
+        if cancel {
+            self.dialog = Dialog::None;
+        }
+    }
+
     fn show_confirm_macro(&mut self, ctx: &egui::Context) {
         let Dialog::ConfirmMacro { index, target } = &self.dialog else { return };
         let (index, target) = (*index, *target);
