@@ -11,6 +11,8 @@ snippet you paste into many switches.
 Open the **Macros** view (📜):
 
 - **New macro** (**+**): give it a name, add steps, and pick an icon/color.
+- **Description** (optional): a free-text note shown as the macro's hover tooltip
+  in the list. Leave it blank and the macro has no tooltip.
 - Each macro has a right-click menu with **Edit…**, **Duplicate**, and **Delete**
   (generic actions, alphabetical, as elsewhere).
 - Filter the list with the search box.

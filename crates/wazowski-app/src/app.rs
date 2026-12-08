@@ -817,6 +817,8 @@ struct MacroForm {
     steps: Vec<Step>,
     icon: String,
     color: Option<[u8; 3]>,
+    /// Optional free-text description, shown as the macro's hover tooltip.
+    description: String,
     /// Optional keyboard shortcut string (e.g. `Ctrl+Shift+P`); `None` = unbound.
     shortcut: Option<String>,
     /// True while the editor is waiting for a key press to set the shortcut.
@@ -5625,8 +5627,13 @@ impl App {
                 if resp.double_clicked() {
                     act = Some(Act::Run(i, MacroTarget::ActivePane));
                 }
-                resp.on_hover_text("Double-click to run on the active terminal; right-click for more")
-                    .context_menu(|ui| {
+                // Only show a tooltip when the macro has a description.
+                let resp = if m.description.is_empty() {
+                    resp
+                } else {
+                    resp.on_hover_text(m.description.as_str())
+                };
+                resp.context_menu(|ui| {
                         if ui.button("Run on active terminal").clicked() {
                             act = Some(Act::Run(i, MacroTarget::ActivePane));
                             ui.close();
@@ -5667,6 +5674,7 @@ impl App {
                     steps: m.steps.clone(),
                     icon: m.icon.clone(),
                     color: m.color,
+                    description: m.description.clone(),
                     shortcut: m.shortcut.clone(),
                     capturing_shortcut: false,
                     error: None,
@@ -5689,6 +5697,7 @@ impl App {
                     steps: Vec::new(),
                     icon: String::new(),
                     color: None,
+                    description: String::new(),
                     shortcut: None,
                     capturing_shortcut: false,
                     error: None,
@@ -9772,6 +9781,13 @@ impl App {
                     ui.label("Name:");
                     ui.text_edit_singleline(&mut form.name);
                 });
+                ui.label("Description:");
+                ui.add(
+                    egui::TextEdit::multiline(&mut form.description)
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Optional — shown as a hover tooltip in the list"),
+                );
                 ui.separator();
                 ui.label("Steps:");
                 let mut remove = None;
@@ -9877,6 +9893,7 @@ impl App {
                 steps: form.steps.clone(),
                 icon: form.icon.clone(),
                 color: form.color,
+                description: form.description.trim().to_owned(),
                 shortcut,
             };
             match form.index {

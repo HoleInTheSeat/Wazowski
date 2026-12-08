@@ -77,6 +77,10 @@ pub struct Macro {
     /// Custom RGB tint; `None` means the theme's default text color.
     #[serde(default)]
     pub color: Option<[u8; 3]>,
+    /// Optional free-text description, shown as the macro's hover tooltip in the
+    /// list. Empty means no tooltip.
+    #[serde(default)]
+    pub description: String,
     /// Optional keyboard shortcut (e.g. `Ctrl+Shift+P`) that runs this macro on
     /// the active terminal — only while a terminal tab has keyboard focus.
     /// `None`/empty means unbound.
@@ -225,6 +229,7 @@ mod tests {
             ],
             icon: String::new(),
             color: None,
+            description: String::new(),
             shortcut: None,
         };
         let file = MacrosFile { macros: vec![m] };
