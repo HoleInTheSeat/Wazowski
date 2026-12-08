@@ -81,6 +81,9 @@ pub struct Macro {
     /// list. Empty means no tooltip.
     #[serde(default)]
     pub description: String,
+    /// `/`-separated folder path this macro lives in; empty means the root.
+    #[serde(default)]
+    pub folder: String,
     /// Optional keyboard shortcut (e.g. `Ctrl+Shift+P`) that runs this macro on
     /// the active terminal — only while a terminal tab has keyboard focus.
     /// `None`/empty means unbound.
@@ -91,6 +94,9 @@ pub struct Macro {
 /// Persisted list of macros (`macros.toml`).
 #[derive(Default, Serialize, Deserialize)]
 struct MacrosFile {
+    /// Explicit folders, so empty ones persist (macros also imply their folders).
+    #[serde(default)]
+    folders: Vec<String>,
     #[serde(default, rename = "macro")]
     macros: Vec<Macro>,
 }
@@ -98,6 +104,7 @@ struct MacrosFile {
 pub struct MacroStore {
     path: Option<PathBuf>,
     pub macros: Vec<Macro>,
+    folders: Vec<String>,
 }
 
 impl MacroStore {
@@ -108,20 +115,20 @@ impl MacroStore {
     }
 
     pub fn load(path: PathBuf) -> Result<Self> {
-        let macros = match fs::read_to_string(&path) {
+        let (macros, folders) = match fs::read_to_string(&path) {
             Ok(text) => {
-                toml::from_str::<MacrosFile>(&text)
-                    .with_context(|| format!("could not parse {}", path.display()))?
-                    .macros
+                let file: MacrosFile = toml::from_str(&text)
+                    .with_context(|| format!("could not parse {}", path.display()))?;
+                (file.macros, file.folders)
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), Vec::new()),
             Err(e) => return Err(e).with_context(|| format!("could not read {}", path.display())),
         };
-        Ok(Self { path: Some(path), macros })
+        Ok(Self { path: Some(path), macros, folders })
     }
 
     pub fn empty() -> Self {
-        Self { path: None, macros: Vec::new() }
+        Self { path: None, macros: Vec::new(), folders: Vec::new() }
     }
 
     pub fn save(&self) -> Result<()> {
@@ -129,15 +136,98 @@ impl MacroStore {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let file = MacrosFile { macros: self.macros.clone() };
+        let file = MacrosFile { folders: self.folders.clone(), macros: self.macros.clone() };
         let text = toml::to_string_pretty(&file).context("could not serialize macros")?;
         fs::write(path, text).with_context(|| format!("could not write {}", path.display()))
+    }
+
+    /// All non-root folder paths, sorted and de-duplicated: explicit folders plus
+    /// any implied by a macro's folder and all of their ancestors.
+    pub fn folders(&self) -> Vec<String> {
+        let mut set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut add_with_ancestors = |path: &str| {
+            if path.is_empty() {
+                return;
+            }
+            let mut acc = String::new();
+            for seg in path.split('/') {
+                if !acc.is_empty() {
+                    acc.push('/');
+                }
+                acc.push_str(seg);
+                set.insert(acc.clone());
+            }
+        };
+        for f in &self.folders {
+            add_with_ancestors(f);
+        }
+        for m in &self.macros {
+            add_with_ancestors(&m.folder);
+        }
+        set.into_iter().collect()
+    }
+
+    /// Creates an empty folder (no-op if it already exists). Returns whether new.
+    pub fn add_folder(&mut self, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() || self.folders.iter().any(|f| f == name) {
+            return false;
+        }
+        self.folders.push(name.to_owned());
+        true
+    }
+
+    /// Removes a folder and all its subfolders, moving affected macros to root.
+    pub fn remove_folder(&mut self, name: &str) {
+        let prefix = format!("{name}/");
+        self.folders.retain(|f| f != name && !f.starts_with(&prefix));
+        for m in &mut self.macros {
+            if m.folder == name || m.folder.starts_with(&prefix) {
+                m.folder.clear();
+            }
+        }
+    }
+
+    /// Renames a folder (and re-paths its subfolders and the macros within).
+    pub fn rename_folder(&mut self, old: &str, new: &str) {
+        let new = new.trim();
+        if new.is_empty() || new == old {
+            return;
+        }
+        let prefix = format!("{old}/");
+        let repath = |f: &str| -> Option<String> {
+            if f == old {
+                Some(new.to_owned())
+            } else {
+                f.strip_prefix(&prefix).map(|rest| format!("{new}/{rest}"))
+            }
+        };
+        for folder in &mut self.folders {
+            if let Some(updated) = repath(folder) {
+                *folder = updated;
+            }
+        }
+        if !self.folders.iter().any(|f| f == new) {
+            self.folders.push(new.to_owned());
+        }
+        for m in &mut self.macros {
+            if let Some(updated) = repath(&m.folder) {
+                m.folder = updated;
+            }
+        }
+    }
+
+    /// Moves the macro at `index` to `folder` (empty string for the root).
+    pub fn move_to_folder(&mut self, index: usize, folder: &str) {
+        if let Some(m) = self.macros.get_mut(index) {
+            m.folder = folder.to_owned();
+        }
     }
 
     /// Writes all macros to `path` as a standalone macros file (plain TOML). The
     /// steps are stored verbatim, so the file is not encrypted.
     pub fn export_to(&self, path: &std::path::Path) -> Result<()> {
-        let file = MacrosFile { macros: self.macros.clone() };
+        let file = MacrosFile { folders: self.folders.clone(), macros: self.macros.clone() };
         let text = toml::to_string_pretty(&file).context("could not serialize macros")?;
         fs::write(path, text).with_context(|| format!("could not write {}", path.display()))
     }
@@ -248,9 +338,10 @@ mod tests {
             icon: String::new(),
             color: None,
             description: String::new(),
+            folder: String::new(),
             shortcut: None,
         };
-        let file = MacrosFile { macros: vec![m] };
+        let file = MacrosFile { folders: Vec::new(), macros: vec![m] };
         let text = toml::to_string_pretty(&file).unwrap();
         let back: MacrosFile = toml::from_str(&text).unwrap();
         assert_eq!(back.macros.len(), 1);

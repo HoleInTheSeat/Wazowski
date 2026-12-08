@@ -17,6 +17,27 @@ Open the **Macros** view (📜):
   (generic actions, alphabetical, as elsewhere).
 - Filter the list with the search box.
 
+## Folders
+
+Organize macros into **folders** (nestable), just like the session manager:
+
+- **New folder** (the folder button in the header) creates one at the root;
+  right-click a folder for **New subfolder…**, **Rename…**, and **Delete folder**
+  (deleting a folder moves its macros back to the root — the macros aren't lost).
+- **Double-click** a folder name (or click its triangle) to expand/collapse it.
+- **Drag** a macro onto a folder to move it there; a macro's right-click menu has
+  **Move to root** to take it back out.
+
+## Import & export
+
+The Macros header has **Import** and **Export** buttons:
+
+- **Export** saves all your macros (and folders) to a `.toml` file you choose.
+  It first warns that the file is **plain, unencrypted text** — every step's typed
+  text is saved as-is — so check that no macro contains passwords or tokens before
+  sharing it.
+- **Import** appends the macros from a `.toml` file you pick.
+
 ## Running a macro
 
 Double-click a macro to run it on the **active terminal**, or use its right-click

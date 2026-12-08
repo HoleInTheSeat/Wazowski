@@ -748,6 +748,10 @@ enum Dialog {
     ConfirmMacro { index: usize, target: MacroTarget },
     /// Warn that exporting macros writes plain, unencrypted text before saving.
     ConfirmExportMacros,
+    /// Create a macro folder under `parent` ("" = root) with the entered name.
+    MacroFolder { parent: String, name: String, error: Option<String> },
+    /// Rename the macro folder at `path` to the entered name.
+    RenameMacroFolder { path: String, name: String, error: Option<String> },
     /// Program info and links.
     About,
     /// Prompt for a username/password at connect time.
@@ -5590,27 +5594,21 @@ impl App {
 
     /// The Macros view: a list of macros to run (double-click) or manage.
     fn sidebar_macros(&mut self, ui: &mut egui::Ui) {
-        enum Act {
-            Run(usize, MacroTarget),
-            Edit(usize),
-            Duplicate(usize),
-            Delete(usize),
-            New,
-            Import,
-            Export,
-        }
-        let mut act = None;
+        let mut act: Option<MacroAct> = None;
         let header_w = ui
             .horizontal(|ui| {
                 ui.heading("Macros");
                 if ui.small_button(icons::PLUS).on_hover_text("New macro").clicked() {
-                    act = Some(Act::New);
+                    act = Some(MacroAct::New);
+                }
+                if ui.small_button(icons::FOLDER).on_hover_text("New folder").clicked() {
+                    act = Some(MacroAct::NewFolder(String::new()));
                 }
                 if ui.small_button(icons::IMPORT).on_hover_text("Import macros…").clicked() {
-                    act = Some(Act::Import);
+                    act = Some(MacroAct::Import);
                 }
                 if ui.small_button(icons::EXPORT).on_hover_text("Export macros…").clicked() {
-                    act = Some(Act::Export);
+                    act = Some(MacroAct::Export);
                 }
             })
             .response
@@ -5620,63 +5618,54 @@ impl App {
         filter_box(ui, &mut self.filter_macros, focus);
         ui.separator();
         let needle = self.filter_macros.to_lowercase();
+
+        // Snapshot the matching macros and build the folder tree.
+        let rows: Vec<MacroRow> = self
+            .macros
+            .macros
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| needle.is_empty() || m.name.to_lowercase().contains(&needle))
+            .map(|(idx, m)| MacroRow {
+                idx,
+                name: m.name.clone(),
+                icon: m.icon.clone(),
+                color: m.color,
+                desc: m.description.clone(),
+                folder: m.folder.clone(),
+            })
+            .collect();
+        let folders = self.macros.folders();
+        let empty_store = self.macros.macros.is_empty();
+        let mut root = MacroNode::default();
+        if needle.is_empty() {
+            // Keep empty folders visible when not filtering.
+            for f in &folders {
+                root.at(f);
+            }
+        }
+        for (ri, row) in rows.iter().enumerate() {
+            root.at(&row.folder).rows.push(ri);
+        }
+
         let w = pane_scroll(ui, |ui| {
-            if self.macros.macros.is_empty() {
+            if empty_store && folders.is_empty() {
                 ui.label(RichText::new("No macros yet. Click + to add one.").weak());
             }
-            for (i, m) in self.macros.macros.iter().enumerate() {
-                if !needle.is_empty() && !m.name.to_lowercase().contains(&needle) {
-                    continue;
-                }
-                let glyph = if m.icon.is_empty() { icons::GEAR } else { m.icon.as_str() };
-                let mut text = RichText::new(format!("{glyph} {}", m.name));
-                if let Some([r, g, b]) = m.color {
-                    text = text.color(Color32::from_rgb(r, g, b));
-                }
-                let resp = ui.selectable_label(false, text);
-                if resp.double_clicked() {
-                    act = Some(Act::Run(i, MacroTarget::ActivePane));
-                }
-                // Only show a tooltip when the macro has a description.
-                let resp = if m.description.is_empty() {
-                    resp
-                } else {
-                    resp.on_hover_text(m.description.as_str())
-                };
-                resp.context_menu(|ui| {
-                        if ui.button("Run on active terminal").clicked() {
-                            act = Some(Act::Run(i, MacroTarget::ActivePane));
-                            ui.close();
-                        }
-                        if ui.button("Run on this tab's panes").clicked() {
-                            act = Some(Act::Run(i, MacroTarget::TabPanes));
-                            ui.close();
-                        }
-                        if ui.button("Run on all terminals").clicked() {
-                            act = Some(Act::Run(i, MacroTarget::AllTerminals));
-                            ui.close();
-                        }
-                        ui.separator();
-                        // Generic actions, in alphanumeric order.
-                        if ui.button("Delete").clicked() {
-                            act = Some(Act::Delete(i));
-                            ui.close();
-                        }
-                        if ui.button("Duplicate").clicked() {
-                            act = Some(Act::Duplicate(i));
-                            ui.close();
-                        }
-                        if ui.button("Edit…").clicked() {
-                            act = Some(Act::Edit(i));
-                            ui.close();
-                        }
-                    });
+            for &ri in &root.rows {
+                macro_row_ui(ui, &rows[ri], &mut act);
+            }
+            for (seg, child) in root.sorted_children() {
+                render_macro_folder(ui, seg, seg, child, &rows, &needle, &mut act);
             }
         });
         self.pane_content_w = w.max(header_w);
+
         match act {
-            Some(Act::Run(i, target)) => self.dialog = Dialog::ConfirmMacro { index: i, target },
-            Some(Act::Edit(i)) => {
+            Some(MacroAct::Run(i, target)) => {
+                self.dialog = Dialog::ConfirmMacro { index: i, target }
+            }
+            Some(MacroAct::Edit(i)) => {
                 let m = &self.macros.macros[i];
                 self.dialog = Dialog::MacroEdit(MacroForm {
                     index: Some(i),
@@ -5690,17 +5679,17 @@ impl App {
                     error: None,
                 });
             }
-            Some(Act::Duplicate(i)) => {
+            Some(MacroAct::Duplicate(i)) => {
                 let mut copy = self.macros.macros[i].clone();
                 copy.name = format!("{} copy", copy.name);
                 self.macros.macros.push(copy);
                 self.save_macros();
             }
-            Some(Act::Delete(i)) => {
+            Some(MacroAct::Delete(i)) => {
                 self.macros.macros.remove(i);
                 self.save_macros();
             }
-            Some(Act::New) => {
+            Some(MacroAct::New) => {
                 self.dialog = Dialog::MacroEdit(MacroForm {
                     index: None,
                     name: String::new(),
@@ -5713,8 +5702,23 @@ impl App {
                     error: None,
                 });
             }
-            Some(Act::Import) => self.import_macros(),
-            Some(Act::Export) => self.dialog = Dialog::ConfirmExportMacros,
+            Some(MacroAct::Import) => self.import_macros(),
+            Some(MacroAct::Export) => self.dialog = Dialog::ConfirmExportMacros,
+            Some(MacroAct::MoveTo(i, folder)) => {
+                self.macros.move_to_folder(i, &folder);
+                self.save_macros();
+            }
+            Some(MacroAct::NewFolder(parent)) => {
+                self.dialog = Dialog::MacroFolder { parent, name: String::new(), error: None };
+            }
+            Some(MacroAct::RenameFolder(path)) => {
+                let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
+                self.dialog = Dialog::RenameMacroFolder { path, name, error: None };
+            }
+            Some(MacroAct::DeleteFolder(path)) => {
+                self.macros.remove_folder(&path);
+                self.save_macros();
+            }
             None => {}
         }
     }
@@ -9332,6 +9336,8 @@ impl App {
             Dialog::MacroEdit(_) => self.show_macro_edit(ctx),
             Dialog::ConfirmMacro { .. } => self.show_confirm_macro(ctx),
             Dialog::ConfirmExportMacros => self.show_confirm_export_macros(ctx),
+            Dialog::MacroFolder { .. } => self.show_macro_folder(ctx),
+            Dialog::RenameMacroFolder { .. } => self.show_rename_macro_folder(ctx),
             Dialog::About => self.show_about(ctx),
             Dialog::ConnectCreds(_) => self.show_connect_creds(ctx),
             Dialog::BulkStyle { .. } => self.show_bulk_style(ctx),
@@ -9924,12 +9930,18 @@ impl App {
                 .as_ref()
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty());
+            // Editing keeps the macro's existing folder; a new macro starts at root.
+            let folder = match form.index {
+                Some(i) => self.macros.macros.get(i).map(|m| m.folder.clone()).unwrap_or_default(),
+                None => String::new(),
+            };
             let m = Macro {
                 name: form.name.trim().to_owned(),
                 steps: form.steps.clone(),
                 icon: form.icon.clone(),
                 color: form.color,
                 description: form.description.trim().to_owned(),
+                folder,
                 shortcut,
             };
             match form.index {
@@ -9998,6 +10010,117 @@ impl App {
         }
         if cancel {
             self.dialog = Dialog::None;
+        }
+    }
+
+    /// New macro folder (or subfolder) dialog.
+    fn show_macro_folder(&mut self, ctx: &egui::Context) {
+        let Dialog::MacroFolder { parent, name, error } = &mut self.dialog else { return };
+        let (parent, mut name, mut error) = (parent.clone(), name.clone(), error.clone());
+        let mut submit = false;
+        let mut cancel = false;
+        egui::Modal::new(egui::Id::unique("macro-new-folder")).show(ctx, |ui| {
+            ui.set_width(340.0);
+            if parent.is_empty() {
+                ui.heading("New folder");
+            } else {
+                ui.heading(format!("New subfolder in “{parent}”"));
+            }
+            ui.add_space(6.0);
+            ui.label("Folder name:");
+            let resp = ui.text_edit_singleline(&mut name);
+            autofocus(ui, &resp);
+            if let Some(e) = &error {
+                ui.add_space(4.0);
+                ui.colored_label(Color32::from_rgb(220, 120, 120), e);
+            }
+            submit |= entered(ui, &resp);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Create").clicked() {
+                    submit = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if submit {
+            let n = name.trim();
+            if n.is_empty() {
+                error = Some("Name cannot be empty".into());
+            } else if n.contains('/') {
+                error = Some("Name can't contain “/”".into());
+            } else {
+                let full = if parent.is_empty() { n.to_owned() } else { format!("{parent}/{n}") };
+                self.macros.add_folder(&full);
+                self.save_macros();
+                self.dialog = Dialog::None;
+                return;
+            }
+        }
+        if cancel {
+            self.dialog = Dialog::None;
+            return;
+        }
+        if let Dialog::MacroFolder { name: nm, error: er, .. } = &mut self.dialog {
+            *nm = name;
+            *er = error;
+        }
+    }
+
+    /// Rename a macro folder dialog.
+    fn show_rename_macro_folder(&mut self, ctx: &egui::Context) {
+        let Dialog::RenameMacroFolder { path, name, error } = &mut self.dialog else { return };
+        let (path, mut name, mut error) = (path.clone(), name.clone(), error.clone());
+        let mut submit = false;
+        let mut cancel = false;
+        egui::Modal::new(egui::Id::unique("macro-rename-folder")).show(ctx, |ui| {
+            ui.set_width(340.0);
+            ui.heading("Rename folder");
+            ui.add_space(6.0);
+            ui.label("Folder name:");
+            let resp = ui.text_edit_singleline(&mut name);
+            autofocus(ui, &resp);
+            if let Some(e) = &error {
+                ui.add_space(4.0);
+                ui.colored_label(Color32::from_rgb(220, 120, 120), e);
+            }
+            submit |= entered(ui, &resp);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Rename").clicked() {
+                    submit = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if submit {
+            let n = name.trim();
+            if n.is_empty() {
+                error = Some("Name cannot be empty".into());
+            } else if n.contains('/') {
+                error = Some("Name can't contain “/”".into());
+            } else {
+                let new_full = match path.rsplit_once('/') {
+                    Some((p, _)) => format!("{p}/{n}"),
+                    None => n.to_owned(),
+                };
+                self.macros.rename_folder(&path, &new_full);
+                self.save_macros();
+                self.dialog = Dialog::None;
+                return;
+            }
+        }
+        if cancel {
+            self.dialog = Dialog::None;
+            return;
+        }
+        if let Dialog::RenameMacroFolder { name: nm, error: er, .. } = &mut self.dialog {
+            *nm = name;
+            *er = error;
         }
     }
 
@@ -13864,6 +13987,182 @@ fn drag_label(
     let resp = ui.add(egui::Button::new(text).frame(false).sense(egui::Sense::click_and_drag()));
     resp.dnd_set_drag_payload(payload);
     resp
+}
+
+// ---- Macro tree -------------------------------------------------------------
+
+/// Drag payload for a macro row: its index in the store.
+#[derive(Clone)]
+struct MacroDrag(usize);
+
+/// An action from the macro tree, applied after the UI pass.
+enum MacroAct {
+    Run(usize, MacroTarget),
+    Edit(usize),
+    Duplicate(usize),
+    Delete(usize),
+    New,
+    Import,
+    Export,
+    /// Move macro `index` into a folder path (empty = root).
+    MoveTo(usize, String),
+    /// Open the new-folder dialog under this parent ("" = root).
+    NewFolder(String),
+    /// Open the rename dialog for this folder path.
+    RenameFolder(String),
+    /// Delete this folder (its macros move to root).
+    DeleteFolder(String),
+}
+
+/// A cheap per-frame snapshot of one macro's display fields.
+struct MacroRow {
+    idx: usize,
+    name: String,
+    icon: String,
+    color: Option<[u8; 3]>,
+    desc: String,
+    folder: String,
+}
+
+/// A folder in the macro tree, holding indices into the row snapshot.
+#[derive(Default)]
+struct MacroNode {
+    children: BTreeMap<String, MacroNode>,
+    rows: Vec<usize>,
+}
+
+impl MacroNode {
+    fn at(&mut self, path: &str) -> &mut MacroNode {
+        let mut node = self;
+        if !path.is_empty() {
+            for seg in path.split('/') {
+                node = node.children.entry(seg.to_owned()).or_default();
+            }
+        }
+        node
+    }
+
+    fn sorted_children(&self) -> Vec<(&String, &MacroNode)> {
+        let mut c: Vec<_> = self.children.iter().collect();
+        c.sort_by(|(a, _), (b, _)| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
+        c
+    }
+}
+
+/// Renders one macro row: a draggable, selectable label with run/edit/… menu.
+fn macro_row_ui(ui: &mut egui::Ui, row: &MacroRow, act: &mut Option<MacroAct>) {
+    let glyph = if row.icon.is_empty() { icons::GEAR } else { row.icon.as_str() };
+    let mut text = RichText::new(format!("{glyph} {}", row.name));
+    if let Some([r, g, b]) = row.color {
+        text = text.color(Color32::from_rgb(r, g, b));
+    }
+    let resp = ui.add(egui::Button::selectable(false, text).sense(egui::Sense::click_and_drag()));
+    resp.dnd_set_drag_payload(MacroDrag(row.idx));
+    if resp.double_clicked() {
+        *act = Some(MacroAct::Run(row.idx, MacroTarget::ActivePane));
+    }
+    let resp = if row.desc.is_empty() { resp } else { resp.on_hover_text(row.desc.as_str()) };
+    resp.context_menu(|ui| {
+        if ui.button("Run on active terminal").clicked() {
+            *act = Some(MacroAct::Run(row.idx, MacroTarget::ActivePane));
+            ui.close();
+        }
+        if ui.button("Run on this tab's panes").clicked() {
+            *act = Some(MacroAct::Run(row.idx, MacroTarget::TabPanes));
+            ui.close();
+        }
+        if ui.button("Run on all terminals").clicked() {
+            *act = Some(MacroAct::Run(row.idx, MacroTarget::AllTerminals));
+            ui.close();
+        }
+        ui.separator();
+        if !row.folder.is_empty() && ui.button("Move to root").clicked() {
+            *act = Some(MacroAct::MoveTo(row.idx, String::new()));
+            ui.close();
+        }
+        if ui.button("Delete").clicked() {
+            *act = Some(MacroAct::Delete(row.idx));
+            ui.close();
+        }
+        if ui.button("Duplicate").clicked() {
+            *act = Some(MacroAct::Duplicate(row.idx));
+            ui.close();
+        }
+        if ui.button("Edit…").clicked() {
+            *act = Some(MacroAct::Edit(row.idx));
+            ui.close();
+        }
+    });
+}
+
+/// Renders a macro folder (collapsible; double-click the name to toggle), its
+/// macros and subfolders, and its drop target / right-click menu.
+fn render_macro_folder(
+    ui: &mut egui::Ui,
+    segment: &str,
+    full: &str,
+    node: &MacroNode,
+    rows: &[MacroRow],
+    filter: &str,
+    act: &mut Option<MacroAct>,
+) {
+    use egui::containers::collapsing_header::CollapsingState;
+    let text = RichText::new(format!("{} {segment}", icons::FOLDER));
+    let empty = node.rows.is_empty() && node.children.is_empty();
+    let header = if empty {
+        ui.horizontal(|ui| {
+            let indent = ui.spacing().indent;
+            ui.add_space(indent);
+            ui.add(egui::Button::new(text).frame(false).sense(egui::Sense::click()))
+        })
+        .inner
+    } else {
+        let id = egui::Id::unique(("macro-folder", full));
+        let mut state = CollapsingState::load_with_default_open(ui.ctx(), id, false);
+        if !filter.is_empty() {
+            state.set_open(true);
+        }
+        let (_toggle, header_inner, _body) = state
+            .show_header(ui, |ui| {
+                ui.add(egui::Button::new(text).frame(false).sense(egui::Sense::click()))
+            })
+            .body(|ui| {
+                for &ri in &node.rows {
+                    macro_row_ui(ui, &rows[ri], act);
+                }
+                for (seg, child) in node.sorted_children() {
+                    let child_full = format!("{full}/{seg}");
+                    render_macro_folder(ui, seg, &child_full, child, rows, filter, act);
+                }
+            });
+        let hr = header_inner.inner;
+        if hr.double_clicked() {
+            let mut st = CollapsingState::load_with_default_open(ui.ctx(), id, false);
+            let open = st.is_open();
+            st.set_open(!open);
+            st.store(ui.ctx());
+            ui.ctx().request_repaint();
+        }
+        hr
+    };
+    // Dropping a macro onto the folder moves it here.
+    if let Some(payload) = header.dnd_release_payload::<MacroDrag>() {
+        *act = Some(MacroAct::MoveTo(payload.0, full.to_owned()));
+    }
+    header.context_menu(|ui| {
+        if ui.button("New subfolder…").clicked() {
+            *act = Some(MacroAct::NewFolder(full.to_owned()));
+            ui.close();
+        }
+        if ui.button("Rename…").clicked() {
+            *act = Some(MacroAct::RenameFolder(full.to_owned()));
+            ui.close();
+        }
+        if ui.button("Delete folder").clicked() {
+            *act = Some(MacroAct::DeleteFolder(full.to_owned()));
+            ui.close();
+        }
+    });
 }
 
 /// The folders in `folders` that aren't nested under another folder in the set, so
