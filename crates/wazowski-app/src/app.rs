@@ -825,6 +825,9 @@ struct MacroForm {
     color: Option<[u8; 3]>,
     /// Optional free-text description, shown as the macro's hover tooltip.
     description: String,
+    /// Folder a *new* macro is created in ("" = root); ignored when editing
+    /// (an edit keeps the macro's existing folder).
+    folder: String,
     /// Optional keyboard shortcut string (e.g. `Ctrl+Shift+P`); `None` = unbound.
     shortcut: Option<String>,
     /// True while the editor is waiting for a key press to set the shortcut.
@@ -5599,7 +5602,7 @@ impl App {
             .horizontal(|ui| {
                 ui.heading("Macros");
                 if ui.small_button(icons::PLUS).on_hover_text("New macro").clicked() {
-                    act = Some(MacroAct::New);
+                    act = Some(MacroAct::New(String::new()));
                 }
                 if ui.small_button(icons::FOLDER).on_hover_text("New folder").clicked() {
                     act = Some(MacroAct::NewFolder(String::new()));
@@ -5658,6 +5661,22 @@ impl App {
             for (seg, child) in root.sorted_children() {
                 render_macro_folder(ui, seg, seg, child, &rows, &needle, &mut act);
             }
+            // Right-click the blank area below the list for New macro / New folder.
+            // `interact` (not an allocation) so it doesn't affect the pane's width.
+            let blank = ui.available_rect_before_wrap();
+            if blank.height() > 1.0 {
+                ui.interact(blank, egui::Id::unique("macro-blank"), egui::Sense::click())
+                    .context_menu(|ui| {
+                        if ui.button("New macro…").clicked() {
+                            act = Some(MacroAct::New(String::new()));
+                            ui.close();
+                        }
+                        if ui.button("New folder…").clicked() {
+                            act = Some(MacroAct::NewFolder(String::new()));
+                            ui.close();
+                        }
+                    });
+            }
         });
         self.pane_content_w = w.max(header_w);
 
@@ -5674,6 +5693,7 @@ impl App {
                     icon: m.icon.clone(),
                     color: m.color,
                     description: m.description.clone(),
+                    folder: m.folder.clone(),
                     shortcut: m.shortcut.clone(),
                     capturing_shortcut: false,
                     error: None,
@@ -5689,7 +5709,7 @@ impl App {
                 self.macros.macros.remove(i);
                 self.save_macros();
             }
-            Some(MacroAct::New) => {
+            Some(MacroAct::New(folder)) => {
                 self.dialog = Dialog::MacroEdit(MacroForm {
                     index: None,
                     name: String::new(),
@@ -5697,6 +5717,7 @@ impl App {
                     icon: String::new(),
                     color: None,
                     description: String::new(),
+                    folder,
                     shortcut: None,
                     capturing_shortcut: false,
                     error: None,
@@ -5733,9 +5754,13 @@ impl App {
             return;
         };
         match MacroStore::import_from(&path) {
-            Ok(mut imported) => {
+            Ok((mut imported, folders)) => {
                 let n = imported.len();
                 self.macros.macros.append(&mut imported);
+                // Bring in empty folders too, so the structure round-trips.
+                for f in &folders {
+                    self.macros.add_folder(f);
+                }
                 self.save_macros();
                 self.dialog = Dialog::Notice {
                     title: "Macros imported".into(),
@@ -9930,10 +9955,11 @@ impl App {
                 .as_ref()
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty());
-            // Editing keeps the macro's existing folder; a new macro starts at root.
+            // Editing keeps the macro's existing folder; a new macro uses the
+            // folder the form was opened for (root unless created inside a folder).
             let folder = match form.index {
                 Some(i) => self.macros.macros.get(i).map(|m| m.folder.clone()).unwrap_or_default(),
-                None => String::new(),
+                None => form.folder.clone(),
             };
             let m = Macro {
                 name: form.name.trim().to_owned(),
@@ -14001,7 +14027,8 @@ enum MacroAct {
     Edit(usize),
     Duplicate(usize),
     Delete(usize),
-    New,
+    /// Create a new macro in a folder path (empty = root).
+    New(String),
     Import,
     Export,
     /// Move macro `index` into a folder path (empty = root).
@@ -14150,6 +14177,10 @@ fn render_macro_folder(
         *act = Some(MacroAct::MoveTo(payload.0, full.to_owned()));
     }
     header.context_menu(|ui| {
+        if ui.button("New macro…").clicked() {
+            *act = Some(MacroAct::New(full.to_owned()));
+            ui.close();
+        }
         if ui.button("New subfolder…").clicked() {
             *act = Some(MacroAct::NewFolder(full.to_owned()));
             ui.close();

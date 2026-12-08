@@ -232,14 +232,15 @@ impl MacroStore {
         fs::write(path, text).with_context(|| format!("could not write {}", path.display()))
     }
 
-    /// Reads macros from a standalone macros file at `path` (does not modify the
-    /// store — the caller decides how to merge them in).
-    pub fn import_from(path: &std::path::Path) -> Result<Vec<Macro>> {
+    /// Reads macros and folders from a standalone macros file at `path` (does not
+    /// modify the store — the caller decides how to merge them in). The folder
+    /// list carries empty folders that no macro implies.
+    pub fn import_from(path: &std::path::Path) -> Result<(Vec<Macro>, Vec<String>)> {
         let text = fs::read_to_string(path)
             .with_context(|| format!("could not read {}", path.display()))?;
         let file: MacrosFile = toml::from_str(&text)
             .with_context(|| format!("could not parse {}", path.display()))?;
-        Ok(file.macros)
+        Ok((file.macros, file.folders))
     }
 }
 
