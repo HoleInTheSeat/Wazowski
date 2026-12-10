@@ -7087,10 +7087,22 @@ impl App {
                                             Some(c) => RichText::new(label.as_str()).color(c),
                                             None => RichText::new(label.as_str()),
                                         };
-                                        ui.add(
-                                            egui::Button::selectable(i == active, text)
+                                        // No selected fill (it drowned out colored
+                                        // labels); the active tab gets an outline.
+                                        let resp = ui.add(
+                                            egui::Button::selectable(false, text)
                                                 .sense(egui::Sense::click_and_drag()),
-                                        )
+                                        );
+                                        if i == active {
+                                            let v = ui.visuals();
+                                            ui.painter().rect_stroke(
+                                                resp.rect,
+                                                v.widgets.inactive.corner_radius,
+                                                egui::Stroke::new(1.5, v.selection.bg_fill),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                        }
+                                        resp
                                     })
                                     .inner;
                                 tab_rects.push(resp.rect);
