@@ -7098,7 +7098,12 @@ impl App {
                                             ui.painter().rect_stroke(
                                                 resp.rect,
                                                 v.widgets.inactive.corner_radius,
-                                                egui::Stroke::new(1.5, v.selection.bg_fill),
+                                                // Match the session's color; plain tabs
+                                                // use the theme's selection color.
+                                                egui::Stroke::new(
+                                                    1.5,
+                                                    tab_colors[i].unwrap_or(v.selection.bg_fill),
+                                                ),
                                                 egui::StrokeKind::Inside,
                                             );
                                         }
