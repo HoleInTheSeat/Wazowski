@@ -5,6 +5,11 @@
 //!
 //! Portable X.509, PKI, JOSE and HTTP signature implementation.
 
+// Wazowski vendor patch: rsa 0.10.0 deprecated the `RsaPrivateKey`/`RsaPublicKey`
+// names (now aliases for `PrivateKey`/`PublicKey`). They still work; silence the
+// warnings rather than churn this vendored copy.
+#![allow(deprecated)]
+
 #[cfg(feature = "http_signature")]
 pub mod http;
 
