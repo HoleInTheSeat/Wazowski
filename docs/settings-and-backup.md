@@ -27,6 +27,9 @@ plain TOML files in your config dir (`~/.config/wazowski/` on Linux).
 ### Tabs
 - **New-tab placement** — far right, next to the current tab, or only duplicates
   next to the current tab.
+- **Switch to an open tab instead of reconnecting** — when a saved session is
+  already open, opening it again from the Sessions pane switches to its tab
+  rather than starting a second connection. Off by default.
 
 ### Vault
 - **Automatic vault backup** — enable, set frequency (days) and destination

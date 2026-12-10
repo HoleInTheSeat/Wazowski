@@ -23,6 +23,16 @@ options, and a *reference* to a vault credential, but **never a secret itself**.
 
   ![Icon and color picker](images/icon-picker.png)
 
+  A session's tabs take on the same text color as its row, so a colored session
+  is easy to spot in the tab strip too.
+
+## Open sessions
+
+A session that's currently open in a tab shows a small **green dot** after its
+name (hover it to see how many tabs). Opening it again normally starts another
+connection; turn on **Settings → Tabs → Switch to an open tab instead of
+reconnecting** to jump to the existing tab instead.
+
 ## Folders
 
 - Sessions are organised in **nested folders** (`work/prod`-style paths).

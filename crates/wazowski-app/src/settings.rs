@@ -130,6 +130,10 @@ pub struct Settings {
     /// `remember_window` is on).
     #[serde(default)]
     pub window_pos: Option<[f32; 2]>,
+    /// When on, opening a saved session that's already open in a tab switches to
+    /// that tab instead of opening a second connection. Off by default.
+    #[serde(default)]
+    pub reuse_session_tab: bool,
     #[serde(skip)]
     path: Option<PathBuf>,
 }
@@ -170,6 +174,7 @@ impl Default for Settings {
             remember_window: false,
             window_size: None,
             window_pos: None,
+            reuse_session_tab: false,
             path: None,
         }
     }

@@ -1,7 +1,7 @@
 //! The Wazowski application: tabs, the session-manager sidebar, the encrypted
 //! vault, and the dialogs that tie them together.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 use eframe::egui::{self, Color32, Key, KeyboardShortcut, RichText};
@@ -312,7 +312,10 @@ fn settings_category_terms(cat: SettingsCategory) -> &'static [&'static str] {
             "scheme",
             "browser",
         ],
-        SettingsCategory::Tabs => &["new tab", "placement", "duplicate", "far right"],
+        SettingsCategory::Tabs => &[
+            "new tab", "placement", "duplicate", "far right", "switch", "open tab", "reconnect",
+            "reuse",
+        ],
         SettingsCategory::Vault => &[
             "vault",
             "credentials",
@@ -2267,6 +2270,16 @@ impl App {
         // The "Sessions pane" shortcut (Ctrl+Shift+1) brings focus back to the tree.
         self.tree_focus = false;
         self.focus_active_pane = true;
+        // With "switch to an open tab" on, a session that's already open just
+        // brings its tab forward instead of connecting a second time.
+        if self.settings.reuse_session_tab
+            && let Some(i) =
+                self.tabs.iter().position(|t| t.session_id.as_deref() == Some(session.id.as_str()))
+        {
+            self.active = i;
+            self.leave_overlay_view();
+            return;
+        }
         // Prompt-everytime (or a vault session with no entry chosen) asks for
         // credentials before connecting. SSH handles this itself inside
         // `start_connect`; RDP/VNC need the prompt raised here.
@@ -4178,6 +4191,21 @@ impl App {
                 }
             });
         });
+        ui.add_space(6.0);
+        if ui
+            .checkbox(
+                &mut self.settings.reuse_session_tab,
+                "Switch to an open tab instead of reconnecting",
+            )
+            .on_hover_text(
+                "When a saved session is already open in a tab, opening it again from \
+                 the Sessions pane switches to that tab rather than starting a second \
+                 connection.",
+            )
+            .changed()
+        {
+            *changed = true;
+        }
     }
 
     fn settings_vault(&mut self, ui: &mut egui::Ui, changed: &mut bool, backup_now: &mut bool) {
@@ -5795,13 +5823,22 @@ impl App {
             }
         }
 
+        // Which saved sessions are open in tabs (id → tab count), for the green
+        // "open" dot on their rows.
+        let mut open: HashMap<String, usize> = HashMap::new();
+        for tab in &self.tabs {
+            if let Some(sid) = &tab.session_id {
+                *open.entry(sid.clone()).or_default() += 1;
+            }
+        }
+
         // Local sessions. The selection is passed only to the store that owns it.
         let local_is_sel = self.sel_store == Some(StoreId::Local);
         let local_sel = local_is_sel.then_some(&self.sel_ids);
         let local_fsel = local_is_sel.then_some(&self.sel_folders);
         render_store(
             ui, &StoreId::Local, &self.sessions, true, &destinations, &mut action, &filter,
-            local_sel, local_fsel, scroll,
+            local_sel, local_fsel, scroll, &open,
         );
 
         // Each shared source as its own collapsible section.
@@ -5828,7 +5865,7 @@ impl App {
             let resp = header.show(ui, |ui| {
                 render_store(
                     ui, &store, source.store(), editable, &destinations, &mut action, &filter,
-                    share_sel, share_fsel, scroll,
+                    share_sel, share_fsel, scroll, &open,
                 );
             });
             // Offline/errored sources: a right-aligned warning triangle whose
@@ -6971,6 +7008,16 @@ impl App {
         // Stable tab ids, so drag-reordering can keep the right tab active and
         // give each tab a drag id that doesn't shift as tabs move.
         let tab_ids: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+        // Each tab's text color matches its saved session's color in the tree.
+        let tab_colors: Vec<Option<Color32>> = self
+            .tabs
+            .iter()
+            .map(|t| {
+                let sid = t.session_id.as_deref()?;
+                let (_, session) = self.find_session_anywhere(sid)?;
+                session_text_color(&session)
+            })
+            .collect();
         let serial_baud = self.active_serial_baud();
         let (show_split, has_multiple_panes) = match self.tabs.get(self.active).map(|t| &t.content) {
             Some(TabContent::Terminal(p)) => (true, p.count() > 1),
@@ -7036,8 +7083,12 @@ impl App {
                                 // Keyed by stable tab id so the drag id is steady.
                                 let resp = ui
                                     .push_id(tab_ids[i], |ui| {
+                                        let text = match tab_colors[i] {
+                                            Some(c) => RichText::new(label.as_str()).color(c),
+                                            None => RichText::new(label.as_str()),
+                                        };
                                         ui.add(
-                                            egui::Button::selectable(i == active, label.as_str())
+                                            egui::Button::selectable(i == active, text)
                                                 .sense(egui::Sense::click_and_drag()),
                                         )
                                     })
@@ -7120,7 +7171,8 @@ impl App {
                                             rect.size(),
                                         );
                                         let fill = ui.visuals().selection.bg_fill;
-                                        let text_color = ui.visuals().strong_text_color();
+                                        let text_color = tab_colors[didx]
+                                            .unwrap_or_else(|| ui.visuals().strong_text_color());
                                         let font = egui::TextStyle::Button.resolve(ui.style());
                                         ui.painter().rect_filled(ghost, 4.0, fill);
                                         ui.painter().text(
@@ -13754,6 +13806,7 @@ fn render_store(
     sel: Option<&HashSet<String>>,
     folder_sel: Option<&HashSet<String>>,
     scroll_to: bool,
+    open: &HashMap<String, usize>,
 ) {
     // Build a nested tree; folder paths synthesize their ancestor nodes. When a
     // filter is active, only sessions whose name matches are included (and empty
@@ -13774,7 +13827,7 @@ fn render_store(
 
     // Root-level sessions, then each top-level folder recursively.
     for &session in &root.sessions {
-        session_row(ui, store, session, destinations, editable, action, sel, scroll_to);
+        session_row(ui, store, session, destinations, editable, action, sel, scroll_to, open);
     }
     for (segment, node) in root.sorted_children() {
         if !filter.is_empty() && !node.has_sessions() {
@@ -13782,7 +13835,7 @@ fn render_store(
         }
         render_folder(
             ui, store, sessions, segment, segment, node, destinations, editable, action, filter,
-            sel, folder_sel, scroll_to,
+            sel, folder_sel, scroll_to, open,
         );
     }
 }
@@ -13804,6 +13857,7 @@ fn render_folder<'a>(
     sel: Option<&HashSet<String>>,
     folder_sel: Option<&HashSet<String>>,
     scroll_to: bool,
+    open: &HashMap<String, usize>,
 ) {
     use egui::containers::collapsing_header::CollapsingState;
 
@@ -13873,7 +13927,7 @@ fn render_folder<'a>(
             })
             .body(|ui| {
                 for &session in &node.sessions {
-                    session_row(ui, store, session, destinations, editable, action, sel, scroll_to);
+                    session_row(ui, store, session, destinations, editable, action, sel, scroll_to, open);
                 }
                 for (child_segment, child) in node.sorted_children() {
                     if !filter.is_empty() && !child.has_sessions() {
@@ -13882,7 +13936,7 @@ fn render_folder<'a>(
                     let child_full = format!("{full}/{child_segment}");
                     render_folder(
                         ui, store, data, child_segment, &child_full, child, destinations,
-                        editable, action, filter, sel, folder_sel, scroll_to,
+                        editable, action, filter, sel, folder_sel, scroll_to, open,
                     );
                 }
             });
@@ -14375,6 +14429,21 @@ fn store_salt(store: &StoreId) -> String {
 /// Renders one session row: double-click connects, right-click opens its menu.
 /// `sel` is the set of selected ids when this row's store owns the selection.
 #[allow(clippy::too_many_arguments)]
+/// The text color a session is drawn with in the Sessions tree — and on its
+/// open tabs: its explicit color, else a per-protocol default (SSH keeps the
+/// theme's text color, which reads white on the dark theme).
+fn session_text_color(session: &Session) -> Option<Color32> {
+    match session.color {
+        Some([r, g, b]) => Some(Color32::from_rgb(r, g, b)),
+        None => match session.protocol {
+            Protocol::Ssh => None,
+            Protocol::Rdp => Some(Color32::from_rgb(90, 170, 255)),
+            Protocol::Vnc => Some(Color32::from_rgb(240, 160, 60)),
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn session_row(
     ui: &mut egui::Ui,
     store: &StoreId,
@@ -14384,6 +14453,7 @@ fn session_row(
     action: &mut Option<TreeAction>,
     sel: Option<&HashSet<String>>,
     scroll_to: bool,
+    open: &HashMap<String, usize>,
 ) {
     let (id, name) = (session.id.as_str(), session.name.as_str());
     let selected = sel.is_some_and(|s| s.contains(id));
@@ -14402,16 +14472,9 @@ fn session_row(
     let icon = if session.icon.is_empty() { default_icon } else { session.icon.as_str() };
     let text = {
         let t = RichText::new(format!("{icon} {name}"));
-        match session.color {
-            // An explicit per-session color wins.
-            Some([r, g, b]) => t.color(Color32::from_rgb(r, g, b)),
-            // Otherwise distinguish types by a default color (SSH keeps the
-            // theme's default text color, which reads white on the dark theme).
-            None => match session.protocol {
-                Protocol::Ssh => t,
-                Protocol::Rdp => t.color(Color32::from_rgb(90, 170, 255)),
-                Protocol::Vnc => t.color(Color32::from_rgb(240, 160, 60)),
-            },
+        match session_text_color(session) {
+            Some(c) => t.color(c),
+            None => t,
         }
     };
     // Indent so the session name lines up with folder names, which sit after the
@@ -14425,11 +14488,23 @@ fn session_row(
                 let indent = ui.spacing().indent;
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.add_space(indent);
-                drag_label(
+                let label = drag_label(
                     ui,
                     text,
                     DragPayload::Session { store: store.clone(), id: id.to_owned() },
-                )
+                );
+                // A green dot marks a session that's currently open in a tab.
+                if let Some(&n) = open.get(id) {
+                    ui.add_space(6.0);
+                    let tip = if n == 1 {
+                        "Open in a tab".to_owned()
+                    } else {
+                        format!("Open in {n} tabs")
+                    };
+                    ui.label(RichText::new("●").small().color(Color32::from_rgb(90, 200, 90)))
+                        .on_hover_text(tip);
+                }
+                label
             })
             .inner
         })
