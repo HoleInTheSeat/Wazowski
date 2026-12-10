@@ -29,7 +29,8 @@ options, and a *reference* to a vault credential, but **never a secret itself**.
 ## Open sessions
 
 A session that's currently open in a tab shows a small **green dot** after its
-name (hover it to see how many tabs). Opening it again normally starts another
+name (hover it to see how many tabs). If the session ends — a disconnect or the
+remote shell exiting — but its tab is still open, the dot turns **red**. Opening it again normally starts another
 connection; turn on **Settings → Tabs → Switch to an open tab instead of
 reconnecting** to jump to the existing tab instead.
 

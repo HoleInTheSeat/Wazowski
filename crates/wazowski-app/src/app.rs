@@ -5823,12 +5823,22 @@ impl App {
             }
         }
 
-        // Which saved sessions are open in tabs (id → tab count), for the green
-        // "open" dot on their rows.
-        let mut open: HashMap<String, usize> = HashMap::new();
+        // Which saved sessions are open in tabs (id → (tabs, tabs still live)),
+        // for the dot on their rows: green while live, red once ended.
+        let mut open: HashMap<String, (usize, usize)> = HashMap::new();
         for tab in &self.tabs {
             if let Some(sid) = &tab.session_id {
-                *open.entry(sid.clone()).or_default() += 1;
+                let live = match &tab.content {
+                    TabContent::Terminal(p) => !p.all_exited(),
+                    TabContent::Remote(r) => !r.ended(),
+                    TabContent::Connecting(c) => c.error.is_none(),
+                    TabContent::Detached { .. } => true,
+                };
+                let e = open.entry(sid.clone()).or_default();
+                e.0 += 1;
+                if live {
+                    e.1 += 1;
+                }
             }
         }
 
@@ -13823,7 +13833,7 @@ fn render_store(
     sel: Option<&HashSet<String>>,
     folder_sel: Option<&HashSet<String>>,
     scroll_to: bool,
-    open: &HashMap<String, usize>,
+    open: &HashMap<String, (usize, usize)>,
 ) {
     // Build a nested tree; folder paths synthesize their ancestor nodes. When a
     // filter is active, only sessions whose name matches are included (and empty
@@ -13874,7 +13884,7 @@ fn render_folder<'a>(
     sel: Option<&HashSet<String>>,
     folder_sel: Option<&HashSet<String>>,
     scroll_to: bool,
-    open: &HashMap<String, usize>,
+    open: &HashMap<String, (usize, usize)>,
 ) {
     use egui::containers::collapsing_header::CollapsingState;
 
@@ -14470,7 +14480,7 @@ fn session_row(
     action: &mut Option<TreeAction>,
     sel: Option<&HashSet<String>>,
     scroll_to: bool,
-    open: &HashMap<String, usize>,
+    open: &HashMap<String, (usize, usize)>,
 ) {
     let (id, name) = (session.id.as_str(), session.name.as_str());
     let selected = sel.is_some_and(|s| s.contains(id));
@@ -14510,16 +14520,31 @@ fn session_row(
                     text,
                     DragPayload::Session { store: store.clone(), id: id.to_owned() },
                 );
-                // A green dot marks a session that's currently open in a tab.
-                if let Some(&n) = open.get(id) {
+                // A dot marks a session that's open in a tab: green while any of
+                // its tabs is live, red once the session has ended in all of them
+                // (the tab is still open, e.g. after a disconnect).
+                if let Some(&(n, live)) = open.get(id) {
                     ui.add_space(6.0);
-                    let tip = if n == 1 {
-                        "Open in a tab".to_owned()
+                    let ended = n - live;
+                    let (color, tip) = if live == 0 {
+                        let tip = if n == 1 {
+                            "Session ended — its tab is still open".to_owned()
+                        } else {
+                            format!("Session ended in all {n} tabs")
+                        };
+                        (Color32::from_rgb(220, 80, 80), tip)
                     } else {
-                        format!("Open in {n} tabs")
+                        let mut tip = if n == 1 {
+                            "Open in a tab".to_owned()
+                        } else {
+                            format!("Open in {n} tabs")
+                        };
+                        if ended > 0 {
+                            tip.push_str(&format!(" ({ended} ended)"));
+                        }
+                        (Color32::from_rgb(90, 200, 90), tip)
                     };
-                    ui.label(RichText::new("●").small().color(Color32::from_rgb(90, 200, 90)))
-                        .on_hover_text(tip);
+                    ui.label(RichText::new("●").small().color(color)).on_hover_text(tip);
                 }
                 label
             })
