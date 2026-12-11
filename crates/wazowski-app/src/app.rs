@@ -14288,9 +14288,6 @@ fn render_folder<'a>(
         }
     };
 
-    // A selected folder gets a highlighted background behind its label.
-    let fill = if selected { ui.visuals().selection.bg_fill } else { Color32::TRANSPARENT };
-
     // An empty folder (no sessions and no subfolders) has nothing to expand, so
     // it's drawn as a plain row with no collapse triangle — a visual cue that it
     // is empty. It stays a drop target and context-menu host.
@@ -14303,7 +14300,7 @@ fn render_folder<'a>(
         // While filtering, force folders open so matches are visible.
         !filter.is_empty(),
         |ui| {
-            egui::Frame::NONE.fill(fill).show(ui, |ui| drag_label(ui, text, payload)).inner
+drag_label(ui, selected, text, payload)
         },
         |ui| {
             for &session in &node.items {
@@ -14427,12 +14424,25 @@ fn render_folder<'a>(
 /// menu. Returns the response for click/menu handling.
 fn drag_label(
     ui: &mut egui::Ui,
+    selected: bool,
     text: impl Into<egui::WidgetText>,
     payload: DragPayload,
 ) -> egui::Response {
-    let resp = ui.add(egui::Button::new(text).frame(false).sense(egui::Sense::click_and_drag()));
+    let resp = tree_item(ui, selected, text, egui::Sense::click_and_drag());
     resp.dnd_set_drag_payload(payload);
     resp
+}
+
+/// A row label in a tree (sessions, macros, and their folders): a selectable
+/// button, so a selected item gets the theme's rounded selection highlight.
+/// Every tree draws its items through this, so selection looks the same in all.
+fn tree_item(
+    ui: &mut egui::Ui,
+    selected: bool,
+    text: impl Into<egui::WidgetText>,
+    sense: egui::Sense,
+) -> egui::Response {
+    ui.add(egui::Button::selectable(selected, text).sense(sense))
 }
 
 // ---- Macro tree -------------------------------------------------------------
@@ -14522,7 +14532,7 @@ fn macro_row_ui(ui: &mut egui::Ui, cx: &MacroTreeCx, row: &MacroRow, act: &mut O
         text = text.color(Color32::from_rgb(r, g, b));
     }
     let selected = cx.sel.contains(&row.idx);
-    let resp = ui.add(egui::Button::selectable(selected, text).sense(egui::Sense::click_and_drag()));
+    let resp = tree_item(ui, selected, text, egui::Sense::click_and_drag());
     resp.dnd_set_drag_payload(MacroDrag(row.idx));
     if resp.double_clicked() {
         *act = Some(MacroAct::Run(row.idx, MacroTarget::ActivePane));
@@ -14616,7 +14626,7 @@ fn render_macro_folder(
         id,
         node.is_empty(),
         !cx.filter.is_empty(),
-        |ui| ui.add(egui::Button::selectable(selected, text).sense(egui::Sense::click())),
+        |ui| tree_item(ui, selected, text, egui::Sense::click()),
         |ui| {
             for &ri in &node.items {
                 macro_row_ui(ui, cx, &cx.rows[ri], act);
@@ -14957,49 +14967,45 @@ fn session_row(
     };
     // Indent so the session name lines up with folder names, which sit after the
     // collapse triangle. The row drags with the primary button; right-click still
-    // opens the menu. A selected row gets a highlighted background.
-    let fill = if selected { ui.visuals().selection.bg_fill } else { Color32::TRANSPARENT };
-    let resp = egui::Frame::NONE
-        .fill(fill)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let indent = ui.spacing().indent;
-                ui.spacing_mut().item_spacing.x = 0.0;
-                ui.add_space(indent);
-                let label = drag_label(
-                    ui,
-                    text,
-                    DragPayload::Session { store: store.clone(), id: id.to_owned() },
-                );
-                // A dot marks a session that's open in a tab: green while any of
-                // its tabs is live, red once the session has ended in all of them
-                // (the tab is still open, e.g. after a disconnect).
-                if let Some(&(n, live)) = open.get(id) {
-                    ui.add_space(6.0);
-                    let ended = n - live;
-                    let (color, tip) = if live == 0 {
-                        let tip = if n == 1 {
-                            "Session ended — its tab is still open".to_owned()
-                        } else {
-                            format!("Session ended in all {n} tabs")
-                        };
-                        (Color32::from_rgb(220, 80, 80), tip)
+    // opens the menu. A selected row's label gets the selection highlight.
+    let resp = ui
+        .horizontal(|ui| {
+            let indent = ui.spacing().indent;
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(indent);
+            let label = drag_label(
+                ui,
+                selected,
+                text,
+                DragPayload::Session { store: store.clone(), id: id.to_owned() },
+            );
+            // A dot marks a session that's open in a tab: green while any of
+            // its tabs is live, red once the session has ended in all of them
+            // (the tab is still open, e.g. after a disconnect).
+            if let Some(&(n, live)) = open.get(id) {
+                ui.add_space(6.0);
+                let ended = n - live;
+                let (color, tip) = if live == 0 {
+                    let tip = if n == 1 {
+                        "Session ended — its tab is still open".to_owned()
                     } else {
-                        let mut tip = if n == 1 {
-                            "Open in a tab".to_owned()
-                        } else {
-                            format!("Open in {n} tabs")
-                        };
-                        if ended > 0 {
-                            tip.push_str(&format!(" ({ended} ended)"));
-                        }
-                        (Color32::from_rgb(90, 200, 90), tip)
+                        format!("Session ended in all {n} tabs")
                     };
-                    ui.label(RichText::new("●").small().color(color)).on_hover_text(tip);
-                }
-                label
-            })
-            .inner
+                    (Color32::from_rgb(220, 80, 80), tip)
+                } else {
+                    let mut tip = if n == 1 {
+                        "Open in a tab".to_owned()
+                    } else {
+                        format!("Open in {n} tabs")
+                    };
+                    if ended > 0 {
+                        tip.push_str(&format!(" ({ended} ended)"));
+                    }
+                    (Color32::from_rgb(90, 200, 90), tip)
+                };
+                ui.label(RichText::new("●").small().color(color)).on_hover_text(tip);
+            }
+            label
         })
         .inner;
     // Scroll the keyboard-selected row into view after arrow navigation.
