@@ -11,7 +11,7 @@ use egui::{Context, RichText};
 use wazowski_ssh::Sftp;
 
 use crate::dialogs::Choice;
-use crate::file_list::{self, Abilities, Entry, RowAct, Tool};
+use crate::file_list::{self, Abilities, Act, BrowserView, Entry, RemoteFiles};
 use crate::jobs::{Job, JobState};
 
 /// Result of a background SFTP job.
@@ -76,15 +76,8 @@ fn mtime(path: &std::path::Path) -> (Option<SystemTime>, u64) {
 pub struct FileBrowser {
     sftp: Sftp,
     cwd: String,
-    entries: Vec<Entry>,
-    selected: Option<usize>,
-    /// The last failure, shown under the toolbar until the next operation.
-    error: Option<String>,
+    view: BrowserView,
     job: Option<Job<Result<JobOutcome, String>>>,
-    /// Set once the initial home-directory listing has been kicked off.
-    started: bool,
-    /// Inline "new folder" name input, shown when `Some`.
-    new_folder: Option<String>,
     /// Temp directory holding files opened from this session (cleared on drop).
     temp_dir: PathBuf,
     /// Remote files opened locally, watched for edits.
@@ -92,18 +85,12 @@ pub struct FileBrowser {
     /// When opened files were last checked for local edits (throttles the stat
     /// calls; the panel used to stat every file every frame).
     open_files_checked: Option<std::time::Instant>,
-    /// Whether to periodically re-list the current directory.
-    auto_refresh: bool,
-    /// When the directory was last (auto-)refreshed.
-    last_refresh: std::time::Instant,
     /// Inline "duplicate" prompt: (source name, new name) when active.
     duplicate: Option<(String, String)>,
-    /// Quick-filter text; matching file names are highlighted (not hidden).
-    highlight: String,
 }
 
 impl FileBrowser {
-    pub fn new(sftp: Sftp) -> Self {
+    pub fn new(sftp: Sftp, auto_refresh: bool) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let temp_dir = std::env::temp_dir().join(format!(
             "wazowski-sftp-{}-{}",
@@ -113,34 +100,13 @@ impl FileBrowser {
         Self {
             sftp,
             cwd: ".".into(),
-            entries: Vec::new(),
-            selected: None,
-            error: None,
+            view: BrowserView::new(auto_refresh),
             job: None,
-            started: false,
-            new_folder: None,
             temp_dir,
             open_files: Vec::new(),
             open_files_checked: None,
-            auto_refresh: false,
-            last_refresh: std::time::Instant::now(),
             duplicate: None,
-            highlight: String::new(),
         }
-    }
-
-    /// Sets the quick-filter text used to highlight matching file names.
-    pub fn set_highlight(&mut self, highlight: &str) {
-        self.highlight = highlight.to_lowercase();
-    }
-
-    /// The current auto-refresh state (persisted per session by the app).
-    pub fn auto_refresh(&self) -> bool {
-        self.auto_refresh
-    }
-
-    pub fn set_auto_refresh(&mut self, on: bool) {
-        self.auto_refresh = on;
     }
 
     /// Spawns a job that lists `path`, resolving it to an absolute path first.
@@ -162,7 +128,7 @@ impl FileBrowser {
         let sftp = self.sftp.clone();
         // Wakes the UI when done, so nothing repaints while the transfer runs.
         self.job = Some(Job::spawn_waking(ctx, move || f(&sftp)));
-        self.error = None;
+        self.view.set_error(None);
     }
 
     fn busy(&self) -> bool {
@@ -176,16 +142,14 @@ impl FileBrowser {
             JobState::Pending => {}
             JobState::Done(Ok(JobOutcome::Listed { cwd, entries })) => {
                 self.cwd = cwd;
-                self.entries = entries;
-                self.selected = None;
+                self.view.set_listing(entries);
                 self.job = None;
-                self.last_refresh = std::time::Instant::now();
             }
             JobState::Done(Ok(JobOutcome::Opened { remote, local })) => {
                 self.job = None;
                 match open::that(&local) {
                     Ok(()) => self.track_open(remote, local),
-                    Err(e) => self.error = Some(format!("could not open the file: {e}")),
+                    Err(e) => self.view.set_error(Some(format!("could not open the file: {e}"))),
                 }
             }
             JobState::Done(Ok(JobOutcome::Acted)) => {
@@ -196,11 +160,11 @@ impl FileBrowser {
                 self.job = None;
             }
             JobState::Done(Err(e)) => {
-                self.error = Some(e);
+                self.view.set_error(Some(e));
                 self.job = None;
             }
             JobState::Lost => {
-                self.error = Some("the operation did not complete".into());
+                self.view.set_error(Some("the operation did not complete".into()));
                 self.job = None;
             }
         }
@@ -214,95 +178,31 @@ impl FileBrowser {
     /// Renders the panel.
     /// Renders the browser and returns the natural width (points) of its file
     /// list, so the containing pane can auto-size to it.
-    pub fn ui(&mut self, ui: &mut egui::Ui, ctx: &Context) -> f32 {
-        if !self.started {
-            self.started = true;
-            self.list(".".into(), ctx);
-        }
-        self.poll(ctx);
-
-        // Auto-refresh the listing periodically. This runs only while the panel
-        // is drawn, so it naturally pauses on tabs the user isn't viewing.
-        const AUTO_REFRESH_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
-        if self.auto_refresh && !self.busy() && self.last_refresh.elapsed() >= AUTO_REFRESH_EVERY {
-            self.refresh(ctx);
-        }
-        if self.auto_refresh {
-            ctx.request_repaint_after(AUTO_REFRESH_EVERY);
-        }
-
-        ui.add_space(4.0);
-        ui.heading("Files");
-        let selected_file = self.selected.and_then(|i| self.entries.get(i)).filter(|e| !e.is_dir);
-        let can_download = selected_file.is_some();
-        let selected_name = selected_file.map(|e| e.name.clone());
-        match file_list::toolbar(ui, self.busy(), self.cwd != "/", can_download) {
-            Some(Tool::Up) => self.go_up(ctx),
-            Some(Tool::Refresh) => self.refresh(ctx),
-            Some(Tool::Upload) => self.upload(ctx),
-            Some(Tool::Download) => {
-                if let Some(name) = selected_name {
-                    self.download(&name, ctx);
-                }
-            }
-            Some(Tool::NewFolder) => self.new_folder = Some(String::new()),
-            None => {}
-        }
-        ui.checkbox(&mut self.auto_refresh, "Auto-refresh")
-            .on_hover_text("Periodically re-list this directory (only while this tab is visible)");
-
-        ui.add_space(2.0);
-        ui.label(RichText::new(&self.cwd).monospace().weak());
-
-        if let Some(name) = &mut self.new_folder {
-            match file_list::inline_prompt(ui, "New folder:", name, "Create") {
-                Choice::Open => {}
-                Choice::Cancel => self.new_folder = None,
-                Choice::Ok => self.create_folder(ctx),
-            }
-        }
-        if let Some((_, new_name)) = &mut self.duplicate {
-            match file_list::inline_prompt(ui, "Duplicate as:", new_name, "Copy") {
-                Choice::Open => {}
-                Choice::Cancel => self.duplicate = None,
-                Choice::Ok => self.do_duplicate(ctx),
-            }
-        }
-        file_list::error_line(ui, self.error.as_deref());
-        ui.separator();
-
-        // Watch opened files for local edits, and keep polling while any are open.
-        self.watch_open_files();
-        if !self.open_files.is_empty() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(500));
-            // The opened-files list lives in a bottom strip so it stays visible
-            // regardless of how long the file list is.
-            egui::Panel::bottom("sftp-bottom").show(ui, |ui| self.open_files_panel(ui, ctx));
-        }
-
-        let abilities = Abilities { open_files: true, duplicate: true };
-        let (act, width) =
-            file_list::entry_list(ui, &self.entries, &mut self.selected, &self.highlight, abilities);
+    /// Carries out a browser action.
+    fn apply(&mut self, act: Act, ctx: &Context) {
         match act {
-            Some(RowAct::Open(name)) => {
-                let is_dir = self.entries.iter().any(|e| e.name == name && e.is_dir);
+            Act::Up => self.list(parent_dir(&self.cwd), ctx),
+            Act::Refresh => self.refresh(ctx),
+            Act::Upload => self.upload(ctx),
+            Act::NewFolder(name) => {
+                let remote = join(&self.cwd, &name);
+                self.spawn(ctx, move |sftp| {
+                    sftp.mkdir(&remote)?;
+                    Ok(JobOutcome::Acted)
+                });
+            }
+            Act::Open(name) => {
+                let is_dir = self.view.entries().iter().any(|e| e.name == name && e.is_dir);
                 if is_dir {
                     self.list(join(&self.cwd, &name), ctx);
                 } else {
                     self.open_file(&name, ctx);
                 }
             }
-            Some(RowAct::Download(name)) => self.download(&name, ctx),
-            Some(RowAct::Duplicate(name)) => self.duplicate = Some((name.clone(), name)),
-            Some(RowAct::Delete(name, is_dir)) => self.delete(&name, is_dir, ctx),
-            None => {}
+            Act::Download(name) => self.download(&name, ctx),
+            Act::Duplicate(name) => self.duplicate = Some((name.clone(), name)),
+            Act::Delete(name, is_dir) => self.delete(&name, is_dir, ctx),
         }
-        width
-    }
-
-    fn go_up(&mut self, ctx: &Context) {
-        let parent = parent_dir(&self.cwd);
-        self.list(parent, ctx);
     }
 
     fn upload(&mut self, ctx: &Context) {
@@ -330,7 +230,7 @@ impl FileBrowser {
     /// Downloads a file into the temp dir and opens it with the host's default app.
     fn open_file(&mut self, name: &str, ctx: &Context) {
         if std::fs::create_dir_all(&self.temp_dir).is_err() {
-            self.error = Some("could not create a temp directory".into());
+            self.view.set_error(Some("could not create a temp directory".into()));
             return;
         }
         let remote = join(&self.cwd, name);
@@ -471,17 +371,57 @@ impl FileBrowser {
         });
     }
 
-    fn create_folder(&mut self, ctx: &Context) {
-        let Some(name) = self.new_folder.take() else { return };
-        let name = name.trim().to_owned();
-        if name.is_empty() {
-            return;
+}
+
+impl RemoteFiles for FileBrowser {
+    fn protocol(&self) -> &'static str {
+        "SFTP"
+    }
+
+    fn view(&self) -> &BrowserView {
+        &self.view
+    }
+
+    fn view_mut(&mut self) -> &mut BrowserView {
+        &mut self.view
+    }
+
+    /// Renders the browser and returns the natural width (points) of its file
+    /// list, so the containing pane can auto-size to it.
+    fn ui(&mut self, ui: &mut egui::Ui, ctx: &Context) -> f32 {
+        if self.view.take_start() {
+            self.list(".".into(), ctx);
         }
-        let remote = join(&self.cwd, &name);
-        self.spawn(ctx, move |sftp| {
-            sftp.mkdir(&remote)?;
-            Ok(JobOutcome::Acted)
-        });
+        self.poll(ctx);
+        // Runs only while the pane is drawn, so it pauses on tabs not in view.
+        if self.view.refresh_due(ctx, self.busy()) {
+            self.refresh(ctx);
+        }
+
+        let header = self.view.header(ui, self.busy(), self.cwd != "/", &self.cwd);
+        if let Some((_, new_name)) = &mut self.duplicate {
+            match file_list::inline_prompt(ui, "Duplicate as:", new_name, "Copy") {
+                Choice::Open => {}
+                Choice::Cancel => self.duplicate = None,
+                Choice::Ok => self.do_duplicate(ctx),
+            }
+        }
+        ui.separator();
+
+        // Watch opened files for local edits, and keep polling while any are open.
+        self.watch_open_files();
+        if !self.open_files.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+            // The opened-files list lives in a bottom strip so it stays visible
+            // regardless of how long the file list is.
+            egui::Panel::bottom("sftp-bottom").show(ui, |ui| self.open_files_panel(ui, ctx));
+        }
+
+        let (row, width) = self.view.list(ui, Abilities { open_files: true, duplicate: true });
+        if let Some(act) = header.or(row) {
+            self.apply(act, ctx);
+        }
+        width
     }
 }
 

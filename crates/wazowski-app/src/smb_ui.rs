@@ -6,11 +6,10 @@
 use std::process::Command;
 use std::sync::{Arc, LazyLock};
 
-use egui::{Context, RichText};
+use egui::Context;
 use regex::Regex;
 
-use crate::dialogs::Choice;
-use crate::file_list::{self, Abilities, Entry, RowAct, Tool};
+use crate::file_list::{self, Abilities, Act, BrowserView, Entry, RemoteFiles};
 use crate::jobs::{Job, JobState};
 
 /// Connection parameters (cloned into worker threads).
@@ -37,18 +36,13 @@ pub struct SmbBrowser {
     conn: SmbConn,
     /// Current directory within the share, backslash-separated; empty = root.
     cwd: String,
-    entries: Vec<Entry>,
-    selected: Option<usize>,
-    error: Option<String>,
+    view: BrowserView,
     job: Option<Job<Result<Outcome, String>>>,
-    started: bool,
-    new_folder: Option<String>,
-    highlight: String,
 }
 
 impl SmbBrowser {
     /// `user`/`password`/`domain` come from the RDP session; `host` is its host.
-    pub fn new(host: &str, user: &str, password: &str, domain: &str) -> Self {
+    pub fn new(host: &str, user: &str, password: &str, domain: &str, auto_refresh: bool) -> Self {
         Self {
             conn: SmbConn {
                 host: host.trim().to_owned(),
@@ -58,23 +52,15 @@ impl SmbBrowser {
                 domain: domain.trim().to_owned(),
             },
             cwd: String::new(),
-            entries: Vec::new(),
-            selected: None,
-            error: None,
+            view: BrowserView::new(auto_refresh),
             job: None,
-            started: false,
-            new_folder: None,
-            highlight: String::new(),
         }
     }
 
-    /// The `\\host\share` path, for the panel heading.
-    pub fn location(&self) -> String {
-        format!("\\\\{}\\{}", self.conn.host, self.conn.share)
-    }
-
-    pub fn set_highlight(&mut self, highlight: &str) {
-        self.highlight = highlight.to_lowercase();
+    /// The full UNC path of the current folder, e.g. `\\host\C$\Windows`.
+    fn location(&self) -> String {
+        let root = format!("\\\\{}\\{}", self.conn.host, self.conn.share);
+        if self.cwd.is_empty() { root } else { format!("{root}\\{}", self.cwd) }
     }
 
     fn busy(&self) -> bool {
@@ -82,15 +68,11 @@ impl SmbBrowser {
     }
 
     /// Spawns a background smbclient job.
-    fn spawn(
-        &mut self,
-        ctx: &Context,
-        f: impl FnOnce(&SmbConn) -> Result<Outcome, String> + Send + 'static,
-    ) {
+    fn spawn(&mut self, ctx: &Context, f: impl FnOnce(&SmbConn) -> Result<Outcome, String> + Send + 'static) {
         let conn = self.conn.clone();
         // Wakes the UI when done, so nothing repaints while smbclient runs.
         self.job = Some(Job::spawn_waking(ctx, move || f(&conn)));
-        self.error = None;
+        self.view.set_error(None);
     }
 
     /// Lists `path` (backslash-separated, relative to the share root).
@@ -102,105 +84,50 @@ impl SmbBrowser {
         });
     }
 
+    /// Runs `command` (after cd-ing into the current folder) and re-lists.
+    fn run_in_cwd(&mut self, ctx: &Context, command: String) {
+        let cwd = self.cwd.clone();
+        self.spawn(ctx, move |conn| {
+            smb_run(conn, &format!("{}{command}", cd_cmd(&cwd)))?;
+            Ok(Outcome::Acted)
+        });
+    }
+
     fn poll(&mut self, ctx: &Context) {
         let Some(job) = &self.job else { return };
-        match job.check() {
-            JobState::Pending => {}
-            JobState::Done(result) => {
-                self.job = None;
-                match result {
-                    Ok(Outcome::Listed { path, entries }) => {
-                        self.cwd = path;
-                        self.entries = entries;
-                        self.selected = None;
-                    }
-                    Ok(Outcome::Acted) => {
-                        let cwd = self.cwd.clone();
-                        self.list(cwd, ctx);
-                    }
-                    Ok(Outcome::Noop) => {}
-                    Err(e) => self.error = Some(e),
-                }
+        let result = match job.check() {
+            JobState::Pending => return,
+            JobState::Done(result) => result,
+            JobState::Lost => Err("the operation did not complete".into()),
+        };
+        self.job = None;
+        match result {
+            Ok(Outcome::Listed { path, entries }) => {
+                self.cwd = path;
+                self.view.set_listing(entries);
             }
-            JobState::Lost => {
-                self.job = None;
-                self.error = Some("the operation did not complete".into());
-            }
+            Ok(Outcome::Acted) => self.list(self.cwd.clone(), ctx),
+            Ok(Outcome::Noop) => {}
+            Err(e) => self.view.set_error(Some(e)),
         }
     }
 
-    /// Renders the browser and returns the natural width (points) of its file
-    /// list, so the containing pane can auto-size to it.
-    pub fn ui(&mut self, ui: &mut egui::Ui, ctx: &Context) -> f32 {
-        self.poll(ctx);
-        if !self.started {
-            self.started = true;
-            self.list(String::new(), ctx);
-        }
-
-        let selected_file = self.selected.and_then(|i| self.entries.get(i)).filter(|e| !e.is_dir);
-        let can_download = selected_file.is_some();
-        let selected_name = selected_file.map(|e| e.name.clone());
-        match file_list::toolbar(ui, self.busy(), !self.cwd.is_empty(), can_download) {
-            Some(Tool::Up) => {
-                let parent = parent_path(&self.cwd);
-                self.list(parent, ctx);
-            }
-            Some(Tool::Refresh) => {
-                let cwd = self.cwd.clone();
-                self.list(cwd, ctx);
-            }
-            Some(Tool::Upload) => self.upload(ctx),
-            Some(Tool::Download) => {
-                if let Some(name) = selected_name {
-                    self.download(&name, ctx);
-                }
-            }
-            Some(Tool::NewFolder) => self.new_folder = Some(String::new()),
-            None => {}
-        }
-        ui.label(RichText::new(format!("\\{}", self.cwd)).monospace().weak());
-
-        if let Some(name) = &mut self.new_folder {
-            match file_list::inline_prompt(ui, "New folder:", name, "Create") {
-                Choice::Open => {}
-                Choice::Cancel => self.new_folder = None,
-                Choice::Ok => {
-                    let name = self.new_folder.take().unwrap_or_default();
-                    if !name.trim().is_empty() {
-                        let cwd = self.cwd.clone();
-                        self.spawn(ctx, move |conn| {
-                            smb_run(conn, &format!("{}mkdir \"{}\"", cd_cmd(&cwd), name.trim()))?;
-                            Ok(Outcome::Acted)
-                        });
-                    }
-                }
-            }
-        }
-        file_list::error_line(ui, self.error.as_deref());
-        ui.separator();
-
-        let abilities = Abilities { open_files: false, duplicate: false };
-        let (act, width) =
-            file_list::entry_list(ui, &self.entries, &mut self.selected, &self.highlight, abilities);
+    /// Carries out a browser action.
+    fn apply(&mut self, act: Act, ctx: &Context) {
         match act {
-            Some(RowAct::Open(name)) => {
-                let path = join_path(&self.cwd, &name);
-                self.list(path, ctx);
+            Act::Up => self.list(parent_path(&self.cwd), ctx),
+            Act::Refresh => self.list(self.cwd.clone(), ctx),
+            Act::Upload => self.upload(ctx),
+            Act::NewFolder(name) => self.run_in_cwd(ctx, format!("mkdir \"{name}\"")),
+            Act::Open(name) => self.list(join_path(&self.cwd, &name), ctx),
+            Act::Download(name) => self.download(&name, ctx),
+            Act::Delete(name, is_dir) => {
+                let verb = if is_dir { "rmdir" } else { "del" };
+                self.run_in_cwd(ctx, format!("{verb} \"{name}\""));
             }
-            Some(RowAct::Download(name)) => self.download(&name, ctx),
-            Some(RowAct::Delete(name, is_dir)) => {
-                let cwd = self.cwd.clone();
-                self.spawn(ctx, move |conn| {
-                    let verb = if is_dir { "rmdir" } else { "del" };
-                    smb_run(conn, &format!("{}{verb} \"{}\"", cd_cmd(&cwd), name))?;
-                    Ok(Outcome::Acted)
-                });
-            }
-            // Not offered for SMB (no `abilities.duplicate`).
-            Some(RowAct::Duplicate(_)) | None => {}
+            // Not offered over SMB (see `Abilities`).
+            Act::Duplicate(_) => {}
         }
-        width
     }
 
     /// Downloads `name` from the current directory to a user-chosen path.
@@ -224,12 +151,43 @@ impl SmbBrowser {
         };
         let name =
             local.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "upload".into());
-        let cwd = self.cwd.clone();
-        self.spawn(ctx, move |conn| {
-            let path = local.to_string_lossy().replace('"', "");
-            smb_run(conn, &format!("{}put \"{}\" \"{}\"", cd_cmd(&cwd), path, name))?;
-            Ok(Outcome::Acted)
-        });
+        let path = local.to_string_lossy().replace('"', "");
+        self.run_in_cwd(ctx, format!("put \"{path}\" \"{name}\""));
+    }
+}
+
+impl RemoteFiles for SmbBrowser {
+    fn protocol(&self) -> &'static str {
+        "SMB"
+    }
+
+    fn view(&self) -> &BrowserView {
+        &self.view
+    }
+
+    fn view_mut(&mut self) -> &mut BrowserView {
+        &mut self.view
+    }
+
+    /// Renders the browser and returns the natural width (points) of its file
+    /// list, so the containing pane can auto-size to it.
+    fn ui(&mut self, ui: &mut egui::Ui, ctx: &Context) -> f32 {
+        self.poll(ctx);
+        if self.view.take_start() {
+            self.list(String::new(), ctx);
+        }
+        if self.view.refresh_due(ctx, self.busy()) {
+            self.list(self.cwd.clone(), ctx);
+        }
+        let location = self.location();
+        let header = self.view.header(ui, self.busy(), !self.cwd.is_empty(), &location);
+        ui.separator();
+        let abilities = Abilities { open_files: false, duplicate: false };
+        let (row, width) = self.view.list(ui, abilities);
+        if let Some(act) = header.or(row) {
+            self.apply(act, ctx);
+        }
+        width
     }
 }
 

@@ -47,6 +47,11 @@ pub const WARNING: &str = "\u{e4e0}"; // warning triangle (offline/errored sourc
 pub const GRID: &str = "\u{e464}"; // tmux (squares-four) — tiled panes
 pub const KEY: &str = "\u{e2d6}"; // SSH keypair
 pub const TAG: &str = "\u{e478}"; // token
+pub const ARROW_UP: &str = "\u{e08e}"; // parent folder
+pub const FOLDER_PLUS: &str = "\u{e258}"; // new folder
+pub const UPLOAD: &str = "\u{e4c0}"; // upload (upload-simple)
+pub const DOWNLOAD: &str = "\u{e20c}"; // download (download-simple)
+pub const CLOCK_CLOCKWISE: &str = "\u{e19e}"; // auto-refresh
 
 /// Icons offered in the session/folder appearance picker, as `(glyph, label)`.
 /// Users pick one; the chosen glyph string is stored in the session/folder, and

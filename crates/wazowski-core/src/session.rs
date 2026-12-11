@@ -150,7 +150,9 @@ pub struct Session {
     /// Optional custom label color, as sRGB `[r, g, b]`.
     #[serde(default)]
     pub color: Option<[u8; 3]>,
-    /// Remembered SFTP auto-refresh state for this session.
+    /// Remembered file-browser auto-refresh state for this session (the SFTP
+    /// browser for SSH, the SMB browser for RDP). Named for its original use;
+    /// kept so existing session files and shared repos still load.
     #[serde(default)]
     pub sftp_auto_refresh: bool,
     /// VNC: observe only (don't send input).

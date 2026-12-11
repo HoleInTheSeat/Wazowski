@@ -34,9 +34,14 @@ useful for devices with a web admin page. The scheme (http/https) is set in
 
 With an SSH tab active, the **Files** view (📁) browses that host over the *same*
 connection: navigate, **upload**, **download**, make folders, duplicate and
-delete. Folders are listed first, then files A–Z. Double-clicking a file opens
-it locally; edits you save are flagged under **Opened files** so you can upload
-them back. Auto-refresh can be remembered per session. (Shown in the SSH screenshot above.)
+delete. Folders are listed first, then files A–Z, under the current path.
+Double-clicking a file opens it locally; edits you save are flagged under
+**Opened files** so you can upload them back.
+
+The toolbar has parent folder, refresh, upload, download (the selected file) and
+new folder, then the **auto-refresh** toggle (the clock): highlighted while on,
+it re-lists the folder every few seconds while the pane is visible. It's
+remembered per session. (Shown in the SSH screenshot above.)
 
 ## RDP (in-window)
 
@@ -62,10 +67,10 @@ With an RDP tab active, the **Files** view browses the host's `\\host\C$` share
 over SMB, using the session's credentials. (Uses `smbclient`, so Linux-only for
 now.)
 
-It shares its toolbar (⬆ parent, ⟳ refresh, 📤 upload, 📥 download, 📁 new
-folder), list (folders first, then A–Z) and right-click menu with the SFTP
-browser. Double-clicking a file downloads it; SFTP's open-locally/edit-watching
-and **Duplicate…** aren't available over SMB.
+It's the same browser as SFTP — same toolbar (including the per-session
+auto-refresh toggle), list and right-click menu — with the full UNC path
+(`\\host\C$\…`) shown under the toolbar. Double-clicking a file downloads it;
+SFTP's open-locally/edit-watching and **Duplicate…** aren't available over SMB.
 
 ![Native RDP session with the remote-ops toolbar](images/rdp-session.png)
 

@@ -30,6 +30,7 @@ use crate::icons;
 use crate::keybinds::{Action, Keymap, format_shortcut, parse_shortcut};
 use crate::macros::{Macro, MacroStore, Step, chord_to_bytes};
 use crate::dialogs::{self, Choice, autofocus, entered};
+use crate::file_list::RemoteFiles;
 use crate::jobs;
 use wazowski_core::folders;
 use crate::network::{self, HostHit, LocalPort, PortHit, ScanHandle};
@@ -105,6 +106,26 @@ impl RestartKind {
     /// Whether an ended tab of this kind should stay open (vs. auto-close).
     fn keep_open(&self) -> bool {
         !matches!(self, RestartKind::Shell)
+    }
+}
+
+impl Tab {
+    /// This tab's remote file browser for the Files pane: SMB for an RDP tab,
+    /// SFTP for an unsplit SSH tab (a split tab has no single host to browse).
+    fn remote_files(&self) -> Option<&dyn RemoteFiles> {
+        if let Some(smb) = &self.smb {
+            return Some(smb);
+        }
+        let single = matches!(&self.content, TabContent::Terminal(p) if p.count() == 1);
+        self.files.as_ref().filter(|_| single).map(|f| f as &dyn RemoteFiles)
+    }
+
+    fn remote_files_mut(&mut self) -> Option<&mut dyn RemoteFiles> {
+        if let Some(smb) = &mut self.smb {
+            return Some(smb);
+        }
+        let single = matches!(&self.content, TabContent::Terminal(p) if p.count() == 1);
+        self.files.as_mut().filter(|_| single).map(|f| f as &mut dyn RemoteFiles)
     }
 }
 
@@ -2391,6 +2412,7 @@ impl App {
                     &user,
                     password.as_deref().unwrap_or(""),
                     &session.domain,
+                    session.sftp_auto_refresh,
                 );
                 let handle = connect_rdp(
                     &session.host,
@@ -2785,10 +2807,9 @@ impl App {
                 Progress::Ready(Connected { backend, output }) => {
                     // Grab SFTP and exec handles before the backend is boxed into
                     // the terminal.
-                    let mut files = FileBrowser::new(backend.sftp());
+                    // Restores this session's remembered auto-refresh setting.
+                    let files = FileBrowser::new(backend.sftp(), auto_refresh);
                     let exec = backend.exec();
-                    // Restore this session's remembered SFTP auto-refresh setting.
-                    files.set_auto_refresh(auto_refresh);
                     let params = c.params.clone();
                     let term = Terminal::new(Box::new(backend), output, TermSize::default());
                     let term_id = term.id();
@@ -5796,51 +5817,23 @@ impl App {
 
     /// The Files view: the SFTP browser for the active single-pane SSH tab.
     fn sidebar_files(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let highlight = self.filter_files.clone();
-        // Whichever branch renders below, its filter box grabs focus on open.
+        // Whichever browser renders, its filter box grabs focus on open.
         let focus = std::mem::take(&mut self.focus_filter);
-        // An RDP tab browses its host over SMB; an unsplit SSH tab uses SFTP.
-        let has_smb = self.tabs.get(self.active).is_some_and(|t| t.smb.is_some());
-        let has_sftp = self.tabs.get(self.active).is_some_and(|t| {
-            t.files.is_some() && matches!(&t.content, TabContent::Terminal(p) if p.count() == 1)
-        });
-
-        // Measured list width (set by whichever branch renders a browser).
-        let mut measured: Option<f32> = None;
-        let header_w: f32;
-        if has_smb {
-            let loc = self.tabs[self.active].smb.as_ref().map(|s| s.location()).unwrap_or_default();
-            header_w = ui.heading("Files (SMB)").rect.width();
-            ui.label(RichText::new(loc).monospace().weak());
-            filter_box(ui, &mut self.filter_files, focus);
-            ui.separator();
-            if let Some(tab) = self.tabs.get_mut(self.active)
-                && let Some(smb) = &mut tab.smb
-            {
-                smb.set_highlight(&highlight);
-                measured = Some(smb.ui(ui, ctx));
-            }
-        } else if has_sftp {
-            header_w = ui.heading("Files (SFTP)").rect.width();
-            filter_box(ui, &mut self.filter_files, focus);
-            ui.separator();
-            if let Some(tab) = self.tabs.get_mut(self.active)
-                && let Some(files) = &mut tab.files
-            {
-                files.set_highlight(&highlight);
-                measured = Some(files.ui(ui, ctx));
-            }
-        } else {
-            header_w = ui.heading("Files").rect.width();
-            filter_box(ui, &mut self.filter_files, focus);
-            ui.separator();
-            // No session to browse — leave the body empty and let the pane shrink
-            // to its minimum width.
-            measured = Some(0.0);
+        let protocol = self.tabs.get(self.active).and_then(Tab::remote_files).map(|f| f.protocol());
+        let title = match protocol {
+            Some(p) => format!("Files ({p})"),
+            None => "Files".to_owned(),
+        };
+        let header_w = ui.heading(title).rect.width();
+        filter_box(ui, &mut self.filter_files, focus);
+        ui.separator();
+        // No session to browse leaves the body empty and lets the pane shrink.
+        let mut measured = 0.0;
+        if let Some(files) = self.tabs.get_mut(self.active).and_then(Tab::remote_files_mut) {
+            files.view_mut().set_highlight(&self.filter_files);
+            measured = files.ui(ui, ctx);
         }
-        if let Some(w) = measured {
-            self.pane_content_w = w.max(header_w);
-        }
+        self.pane_content_w = measured.max(header_w);
     }
 
     fn sidebar_sessions(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -10123,6 +10116,7 @@ impl App {
                 &username,
                 &form.password,
                 &session.domain,
+                session.sftp_auto_refresh,
             );
             let handle = connect_rdp(
                 &session.host,
@@ -13899,10 +13893,10 @@ impl eframe::App for App {
                 self.macro_run = None;
             }
         }
-        // The SFTP browser now lives in the left pane's "Files" view (see sidebar).
-        // Persist a changed SFTP auto-refresh toggle back to the saved session.
+        // Persist a changed file-browser auto-refresh toggle (SFTP or SMB) back to
+        // the saved session.
         let pref = self.tabs.get(self.active).and_then(|t| {
-            Some((t.session_id.clone()?, t.files.as_ref()?.auto_refresh()))
+            Some((t.session_id.clone()?, t.remote_files()?.view().auto_refresh))
         });
         // Compare by reference first; only clone the session when it changed.
         if let Some((sid, current)) = pref
