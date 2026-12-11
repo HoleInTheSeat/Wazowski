@@ -3791,11 +3791,11 @@ impl App {
     }
 
     /// Polls the background update check / download workers and advances the UI.
-    /// Drains output for every terminal, not just the visible ones (the visible
+    /// Drains output for every open terminal, on screen or not (the visible
     /// pane also processes as it draws; a second call is a cheap no-op). Without
     /// this, a background tab's output piles up unbounded and its session's
     /// exit goes unnoticed until the tab is shown.
-    fn process_hidden_terminals(&mut self, ctx: &egui::Context) {
+    fn process_all_terminals(&mut self, ctx: &egui::Context) {
         for tab in &mut self.tabs {
             if let TabContent::Terminal(panes) = &mut tab.content {
                 panes.for_each(|t| t.process(ctx));
@@ -13610,7 +13610,7 @@ impl eframe::App for App {
 
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.central(ui));
 
-        self.process_hidden_terminals(&ctx);
+        self.process_all_terminals(&ctx);
         self.poll_updates(&ctx);
         self.show_dialog(&ctx);
 
