@@ -6,7 +6,8 @@ use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
 use egui::{
-    Align2, Color32, CursorIcon, EventFilter, FontId, Id, Key, Modifiers, MouseWheelUnit,
+    Align2, Color32, CursorIcon, EventFilter, FontId, Id, Key, KeyboardShortcut, Modifiers,
+    MouseWheelUnit,
     PointerButton, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2, ViewportCommand,
     pos2, vec2,
 };
@@ -27,11 +28,13 @@ const LEFT_PADDING: f32 = 12.0;
 /// Draws a [`Terminal`] filling the available space and feeds it keyboard and mouse input.
 ///
 /// Copy/paste: selecting text copies it; Ctrl+Shift+C / Ctrl+Shift+V also work,
-/// and right or middle click pastes.
+/// right or middle click pastes, and so does the configurable paste shortcut
+/// (Shift+Insert by default). Files dropped onto the terminal type their paths.
 pub struct TerminalView<'a> {
     terminal: &'a mut Terminal,
     font: FontId,
     interactive: bool,
+    paste_shortcut: Option<KeyboardShortcut>,
     search: Option<SearchQuery>,
     highlights: &'a [(regex::Regex, Color32)],
 }
@@ -76,9 +79,16 @@ impl<'a> TerminalView<'a> {
             terminal,
             font: FontId::monospace(14.0),
             interactive: true,
+            paste_shortcut: None,
             search: None,
             highlights: &[],
         }
+    }
+
+    /// An extra shortcut that pastes the clipboard (e.g. Shift+Insert).
+    pub fn paste_shortcut(mut self, shortcut: Option<KeyboardShortcut>) -> Self {
+        self.paste_shortcut = shortcut;
+        self
     }
 
     /// Sets regex highlight rules (pattern → color) applied to the output text.
@@ -106,7 +116,7 @@ impl<'a> TerminalView<'a> {
     }
 
     pub fn show(self, ui: &mut Ui) -> Response {
-        let Self { terminal: t, font, interactive, search, highlights } = self;
+        let Self { terminal: t, font, interactive, paste_shortcut, search, highlights } = self;
         t.process(ui.ctx());
 
         let rect = ui.available_rect_before_wrap();
@@ -151,19 +161,74 @@ impl<'a> TerminalView<'a> {
                     EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true },
                 )
             });
-            handle_keyboard(ui, t);
+            handle_keyboard(ui, t, paste_shortcut);
         }
         handle_mouse(ui, t, &response, &grid);
         if response.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::Text);
         }
+        let drop_hover = handle_file_drop(ui, t, rect, focused, &response);
 
         paint(ui, t, rect, &grid, &font, focused, search.as_ref(), highlights);
+        if drop_hover {
+            let color = ui.visuals().selection.stroke.color;
+            ui.painter().rect_stroke(rect.shrink(1.0), 2.0, Stroke::new(2.0, color), StrokeKind::Inside);
+        }
         response
     }
 }
 
-fn handle_keyboard(ui: &Ui, t: &mut Terminal) {
+/// Types the paths of files dropped onto this terminal (quoted for a shell,
+/// space-separated, with a trailing space so drops can be chained). Returns
+/// whether files are currently being dragged over it, to draw a drop outline.
+///
+/// The target is the terminal under the pointer; if the pointer position is
+/// unknown (some platforms don't report it during a drag), the focused one.
+fn handle_file_drop(ui: &Ui, t: &mut Terminal, rect: Rect, focused: bool, response: &Response) -> bool {
+    let (dropped, hovering, pointer) = ui.input(|i| {
+        (
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_string_lossy().into_owned())
+                .filter(|p| !p.is_empty())
+                .collect::<Vec<_>>(),
+            !i.raw.hovered_files.is_empty(),
+            i.pointer.latest_pos(),
+        )
+    });
+    let over = match pointer {
+        Some(p) => rect.contains(p),
+        None => focused,
+    };
+    if !over {
+        return false;
+    }
+    if !dropped.is_empty() {
+        let mut text = dropped.iter().map(|p| shell_quote(p)).collect::<Vec<_>>().join(" ");
+        text.push(' ');
+        t.paste(&text);
+        response.request_focus();
+    }
+    hovering
+}
+
+/// Quotes a path for the shell if it has anything beyond plain path characters:
+/// POSIX single quotes on Unix, double quotes on Windows.
+fn shell_quote(path: &str) -> String {
+    let plain = |c: char| {
+        c.is_ascii_alphanumeric() || "_-./:+=@,%~".contains(c) || (cfg!(windows) && c == '\\')
+    };
+    if !path.is_empty() && path.chars().all(plain) {
+        path.to_owned()
+    } else if cfg!(windows) {
+        format!("\"{path}\"")
+    } else {
+        format!("'{}'", path.replace('\'', r"'\''"))
+    }
+}
+
+fn handle_keyboard(ui: &Ui, t: &mut Terminal, paste_shortcut: Option<KeyboardShortcut>) {
     let (events, mods) = ui.input(|i| (i.events.clone(), i.modifiers));
     let app_cursor = t.term.mode().contains(TermMode::APP_CURSOR);
 
@@ -177,7 +242,17 @@ fn handle_keyboard(ui: &Ui, t: &mut Terminal) {
                 }
             }
             egui::Event::Ime(egui::ImeEvent::Commit(text)) => t.input(text.as_bytes()),
-            egui::Event::Key { key, pressed: true, modifiers, .. } => {
+            egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } => {
+                // The paste shortcut asks the window system for the clipboard; it
+                // arrives as an `Event::Paste` on a later frame (see below).
+                if let Some(sc) = paste_shortcut
+                    && (key == sc.logical_key || physical_key == Some(sc.logical_key))
+                    && modifiers.matches_exact(sc.modifiers)
+                {
+                    t.paste_requested = true;
+                    ui.ctx().send_viewport_cmd(ViewportCommand::RequestPaste);
+                    continue;
+                }
                 if modifiers.shift && !modifiers.ctrl {
                     match key {
                         Key::PageUp => {
@@ -605,7 +680,28 @@ fn foreground(cell: &Cell, palette: &Palette, colors: &Colors) -> Color32 {
 mod tests {
     use egui::Color32;
 
-    use super::HighlightCache;
+    use super::{HighlightCache, shell_quote};
+
+    #[test]
+    fn plain_paths_are_left_alone() {
+        assert_eq!(shell_quote("/home/me/file.txt"), "/home/me/file.txt");
+        assert_eq!(shell_quote("~/a-b_c+d@e,f%g=h"), "~/a-b_c+d@e,f%g=h");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_paths_with_specials_are_single_quoted() {
+        assert_eq!(shell_quote("/tmp/my file"), "'/tmp/my file'");
+        assert_eq!(shell_quote("/tmp/it's"), r"'/tmp/it'\''s'");
+        assert_eq!(shell_quote("/tmp/$HOME"), "'/tmp/$HOME'");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_paths_with_spaces_are_double_quoted() {
+        assert_eq!(shell_quote(r"C:\Users\me\file.txt"), r"C:\Users\me\file.txt");
+        assert_eq!(shell_quote(r"C:\Program Files\x"), r#""C:\Program Files\x""#);
+    }
 
     #[test]
     fn highlight_cache_reuses_rows_and_resets_on_rule_change() {

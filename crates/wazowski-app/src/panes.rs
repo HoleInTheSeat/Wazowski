@@ -439,6 +439,7 @@ impl Panes {
         highlights: &[(Regex, egui::Color32)],
         action: &mut Option<PaneAction>,
         focus_request: bool,
+        paste_shortcut: Option<egui::KeyboardShortcut>,
     ) -> ShowResult {
         let area = ui.available_rect_before_wrap();
         let multi = self.count() > 1;
@@ -462,6 +463,7 @@ impl Panes {
                     source: &mut source,
                     action,
                     focus_request,
+                    paste_shortcut,
                     clicked: &mut clicked,
                 },
                 ui,
@@ -500,6 +502,8 @@ struct Ctx<'a> {
     /// When true, the currently-focused pane requests keyboard focus this frame
     /// (used to hand focus to a session launched from the keyboard).
     focus_request: bool,
+    /// Extra shortcut that pastes into the focused terminal (Shift+Insert).
+    paste_shortcut: Option<egui::KeyboardShortcut>,
     /// Set when the user clicks/drags into a terminal this frame (so the app can
     /// take keyboard focus away from the sessions tree).
     clicked: &'a mut bool,
@@ -521,6 +525,7 @@ impl Ctx<'_> {
             source: self.source,
             action: self.action,
             focus_request: self.focus_request,
+            paste_shortcut: self.paste_shortcut,
             clicked: self.clicked,
         }
     }
@@ -549,6 +554,7 @@ fn show_pane(mut cx: Ctx, ui: &mut Ui, pane: &mut Pane, area: Rect) {
                         .search(cx.search.cloned())
                         .font_size(cx.font_size)
                         .highlights(cx.highlights)
+                        .paste_shortcut(cx.paste_shortcut)
                         .show(ui)
                 })
                 .inner;

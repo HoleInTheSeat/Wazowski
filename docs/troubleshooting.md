@@ -140,6 +140,17 @@ Use the session toolbar's **Paste text** button, which types your clipboard as
 keystrokes. Multi-line pastes ask for confirmation first, since newlines act as
 Enter.
 
+## Dropping files onto a terminal does nothing (Linux)
+
+On a native **Wayland** session the windowing library Wazowski uses doesn't
+receive file drops yet. It works under X11 (and on Windows and macOS). To use it
+on a Wayland desktop, start Wazowski through XWayland by clearing
+`WAYLAND_DISPLAY`:
+
+```sh
+WAYLAND_DISPLAY= wazowski
+```
+
 ## Optional tools missing
 
 **Settings → Extras** shows which optional helpers are present (`jq`, `smbclient`,

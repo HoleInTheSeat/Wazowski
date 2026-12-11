@@ -27,6 +27,7 @@ defaults are below.
 | Terminal: larger font | `Ctrl+=` |
 | Terminal: smaller font | `Ctrl+-` |
 | Terminal: reset font size | `Ctrl+0` |
+| Terminal: paste | `Shift+Insert` |
 
 Each pane shortcut switches to that pane **and** moves the keyboard there — into
 the sessions tree (for arrow-key navigation) for the Sessions pane, or into the
@@ -36,6 +37,9 @@ pane's filter box for the others.
 scrollback is saved to a text file, and an RDP/VNC tab's current frame is saved
 as a PNG — both ask where to save. Note this overrides the terminal's `Ctrl+S`
 flow-control (XOFF); rebind it if you need XOFF.
+
+**Terminal: paste** only acts when a terminal has the keyboard focus, so it
+never interferes with typing in a text field.
 
 ## Rebinding
 

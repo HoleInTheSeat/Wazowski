@@ -62,6 +62,13 @@ edit, add, and reset rules to the built-in defaults.
 ## Copy and paste
 
 - **Select** text to copy it (copy-on-select), or use your platform's copy key.
-- **Right-click** pastes.
+- **Right-click** (or middle-click) pastes.
+- **Shift+Insert** pastes too (rebindable as *Terminal: paste* in
+  [Keyboard shortcuts](keybindings.md)), as does `Ctrl+Shift+V`.
+- **Drag and drop files** onto a terminal to type their full paths at the
+  cursor. Paths with spaces or special characters are quoted for the shell, and
+  several files are separated by spaces. Nothing is run — press Enter yourself.
+  (Not available on a native Wayland session — see
+  [Troubleshooting](troubleshooting.md).)
 - In RDP/VNC sessions, use the toolbar's **paste** button — see
   [Connections](connections.md).

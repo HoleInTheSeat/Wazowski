@@ -7569,6 +7569,7 @@ impl App {
                         highlights,
                         &mut pane_action,
                         focus_request,
+                        Some(self.keymap.get(Action::Paste)),
                     );
                     broadcast_src = result.broadcast;
                     clicked_terminal = result.clicked;
@@ -7819,7 +7820,7 @@ impl App {
             && let TabContent::Terminal(panes) = &mut tab.content
         {
             let fs = tab.font_size;
-            let _ = panes.show(ui, false, false, None, &[], None, fs, &[], &mut None, false);
+            let _ = panes.show(ui, false, false, None, &[], None, fs, &[], &mut None, false, None);
         }
         match act {
             Some(EndAct::Restart) => {

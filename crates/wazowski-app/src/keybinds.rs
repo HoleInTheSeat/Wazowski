@@ -50,10 +50,12 @@ pub enum Action {
     FontSizeUp,
     FontSizeDown,
     FontSizeReset,
+    /// Paste the clipboard into the focused terminal.
+    Paste,
 }
 
 impl Action {
-    pub const ALL: [Action; 22] = [
+    pub const ALL: [Action; 23] = [
         Action::NewShell,
         Action::CloseTab,
         Action::NextTab,
@@ -76,6 +78,7 @@ impl Action {
         Action::FontSizeUp,
         Action::FontSizeDown,
         Action::FontSizeReset,
+        Action::Paste,
     ];
 
     /// Human-readable name shown in the Settings dialog and menus.
@@ -103,6 +106,7 @@ impl Action {
             Action::FontSizeUp => "Terminal: larger font",
             Action::FontSizeDown => "Terminal: smaller font",
             Action::FontSizeReset => "Terminal: reset font size",
+            Action::Paste => "Terminal: paste",
         }
     }
 
@@ -134,6 +138,7 @@ impl Action {
             "font_size_up" => Action::FontSizeUp,
             "font_size_down" => Action::FontSizeDown,
             "font_size_reset" => Action::FontSizeReset,
+            "paste" => Action::Paste,
             _ => return None,
         })
     }
@@ -168,6 +173,9 @@ impl Action {
             Action::FontSizeUp => KeyboardShortcut::new(ctrl, Key::Equals),
             Action::FontSizeDown => KeyboardShortcut::new(ctrl, Key::Minus),
             Action::FontSizeReset => KeyboardShortcut::new(ctrl, Key::Num0),
+            // The classic terminal paste key (PuTTY, xterm, MobaXterm). Handled by
+            // the focused terminal itself, so it never fires in a text field.
+            Action::Paste => KeyboardShortcut::new(Modifiers::SHIFT, Key::Insert),
         }
     }
 }
