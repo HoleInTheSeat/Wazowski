@@ -336,10 +336,60 @@ struct TextRun {
     text: String,
 }
 
+/// Highlight-rule matches cached per distinct row text. Terminal output mostly
+/// leaves rows unchanged between frames, so running every regex over every row
+/// each frame (which happens on each output chunk and mouse move) is wasted;
+/// with this, only new or changed rows are matched.
+#[derive(Default)]
+pub(crate) struct HighlightCache {
+    /// Fingerprint of the rule set the cached spans were computed with.
+    rules: u64,
+    /// Row text → `(start char, char count, color)` spans, in rule order (later
+    /// rules win where they overlap).
+    rows: std::collections::HashMap<String, Vec<(usize, usize, Color32)>>,
+}
+
+impl HighlightCache {
+    /// Bounds memory: a scrolling log produces endless distinct rows.
+    const MAX_ROWS: usize = 4096;
+
+    fn spans(&mut self, text: String, rules: &[(regex::Regex, Color32)]) -> &[(usize, usize, Color32)] {
+        let fingerprint = rules_fingerprint(rules);
+        if fingerprint != self.rules || self.rows.len() >= Self::MAX_ROWS {
+            self.rows.clear();
+            self.rules = fingerprint;
+        }
+        self.rows.entry(text).or_insert_with_key(|text| highlight_spans(text, rules))
+    }
+}
+
+fn rules_fingerprint(rules: &[(regex::Regex, Color32)]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for (re, color) in rules {
+        re.as_str().hash(&mut h);
+        color.to_array().hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Runs every rule over one row's text; spans are in chars (= cells), not bytes.
+fn highlight_spans(text: &str, rules: &[(regex::Regex, Color32)]) -> Vec<(usize, usize, Color32)> {
+    let mut spans = Vec::new();
+    for (re, color) in rules {
+        for m in re.find_iter(text) {
+            let start = text[..m.start()].chars().count();
+            let len = text[m.start()..m.end()].chars().count();
+            spans.push((start, len, *color));
+        }
+    }
+    spans
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint(
     ui: &Ui,
-    t: &Terminal,
+    t: &mut Terminal,
     rect: Rect,
     grid: &Grid,
     font: &FontId,
@@ -348,6 +398,7 @@ fn paint(
     highlights: &[(regex::Regex, Color32)],
 ) {
     let painter = ui.painter_at(rect);
+    let highlight_cache = &mut t.highlight_cache;
     let palette = &t.palette;
     painter.rect_filled(rect, 0.0, palette.background);
 
@@ -385,20 +436,16 @@ fn paint(
         }
     }
 
-    // Highlight foreground overrides, keyed by (row, column).
-    let mut highlight_fg: std::collections::HashMap<(i32, usize), Color32> =
-        std::collections::HashMap::new();
+    // Highlight foreground overrides, one slot per visible cell (row-major).
+    let mut highlight_fg: Vec<Option<Color32>> = Vec::new();
     if !highlights.is_empty() {
+        highlight_fg = vec![None; grid.rows * grid.cols];
         for (ri, cols) in row_chars.iter().enumerate() {
             let text: String = cols.iter().map(|(_, c)| *c).collect();
-            for (re, color) in highlights {
-                for m in re.find_iter(&text) {
-                    let start = text[..m.start()].chars().count();
-                    let len = text[m.start()..m.end()].chars().count();
-                    for k in start..start + len {
-                        if let Some((col, _)) = cols.get(k) {
-                            highlight_fg.insert((ri as i32, *col), *color);
-                        }
+            for &(start, len, color) in highlight_cache.spans(text, highlights) {
+                for (col, _) in cols.iter().skip(start).take(len) {
+                    if *col < grid.cols {
+                        highlight_fg[ri * grid.cols + col] = Some(color);
                     }
                 }
             }
@@ -423,7 +470,9 @@ fn paint(
         if flags.contains(Flags::INVERSE) {
             std::mem::swap(&mut fg, &mut bg);
         }
-        if let Some(color) = highlight_fg.get(&(row, col)) {
+        if row >= 0
+            && let Some(Some(color)) = highlight_fg.get(row as usize * grid.cols + col)
+        {
             fg = *color;
         }
         if selection.is_some_and(|s| s.contains(indexed.point)) {
@@ -550,4 +599,28 @@ fn foreground(cell: &Cell, palette: &Palette, colors: &Colors) -> Color32 {
     };
     let fg = palette.resolve(color, colors);
     if cell.flags.contains(Flags::DIM) { dim(fg) } else { fg }
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::Color32;
+
+    use super::HighlightCache;
+
+    #[test]
+    fn highlight_cache_reuses_rows_and_resets_on_rule_change() {
+        let red = Color32::RED;
+        let rules = vec![(regex::Regex::new("(?i)error").unwrap(), red)];
+        let mut cache = HighlightCache::default();
+        // Spans are in chars: "é" is two bytes but one cell.
+        assert_eq!(cache.spans("é ERROR x".into(), &rules), &[(2, 5, red)]);
+        assert_eq!(cache.rows.len(), 1);
+        cache.spans("é ERROR x".into(), &rules);
+        assert_eq!(cache.rows.len(), 1, "same text must hit the cache");
+        // Editing the rules invalidates every cached row.
+        let green = Color32::GREEN;
+        let edited = vec![(regex::Regex::new("x").unwrap(), green)];
+        assert_eq!(cache.spans("é ERROR x".into(), &edited), &[(8, 1, green)]);
+        assert_eq!(cache.rows.len(), 1);
+    }
 }

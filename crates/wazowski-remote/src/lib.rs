@@ -27,6 +27,18 @@ pub struct FrameBuf {
     pub height: usize,
     pub rgba: Vec<u8>,
     pub seq: u64,
+    /// Called after a new frame is published or the session ends, so the UI
+    /// repaints on change instead of polling (see [`RemoteHandle::set_waker`]).
+    waker: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+/// Wakes the UI, if it registered a waker. The waker is cloned out first so it
+/// runs without the frame lock held.
+pub(crate) fn wake_ui(frame: &Mutex<FrameBuf>) {
+    let waker = frame.lock().ok().and_then(|g| g.waker.clone());
+    if let Some(waker) = waker {
+        waker();
+    }
 }
 
 /// An event from a backend to the UI.
@@ -119,6 +131,14 @@ impl RemoteHandle {
     /// resumes and repaints the current screen.
     pub fn set_active(&self, active: bool) {
         self.active.store(active, Ordering::Relaxed);
+    }
+
+    /// Registers a callback (typically `egui::Context::request_repaint`) that the
+    /// backend calls whenever a new frame is ready or the session ends.
+    pub fn set_waker(&self, waker: impl Fn() + Send + Sync + 'static) {
+        if let Ok(mut guard) = self.frame.lock() {
+            guard.waker = Some(Arc::new(waker));
+        }
     }
 
     /// Drains any backend events emitted since the last call.

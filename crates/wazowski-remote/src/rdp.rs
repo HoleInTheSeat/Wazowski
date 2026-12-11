@@ -58,6 +58,7 @@ pub(crate) async fn run(
         let _ = ev_tx.send(RemoteEvent::Error(e.to_string()));
     }
     let _ = ev_tx.send(RemoteEvent::Disconnected);
+    crate::wake_ui(&frame);
 }
 
 /// A `NetworkClient` is only used for Kerberos (KDC round-trips). We authenticate
@@ -434,6 +435,8 @@ fn publish(frame: &Arc<Mutex<FrameBuf>>, image: &DecodedImage) {
         guard.rgba.clear();
         guard.rgba.extend_from_slice(image.data());
         guard.seq = guard.seq.wrapping_add(1);
+        drop(guard);
+        crate::wake_ui(frame);
     }
 }
 

@@ -36,9 +36,10 @@ pub struct RemoteTab {
     buttons: u8,
     /// Modifier state last frame, to synthesize modifier key up/down.
     mods: Modifiers,
-    /// When a new frame last arrived, to pick the repaint cadence: fast while the
-    /// remote is actively updating, slow when its screen is static.
-    last_frame: std::time::Instant,
+    /// Whether the backend has been given a waker (to repaint on new frames).
+    waker_set: bool,
+    /// Last pointer position sent, so hovering without moving sends nothing.
+    last_pointer: Option<(u16, u16)>,
     /// RDP smart sizing: when set, the pane's pixel size is sent to the backend
     /// (debounced) so the server matches its resolution to the window.
     report_resize: bool,
@@ -70,7 +71,8 @@ impl RemoteTab {
             view_only,
             buttons: 0,
             mods: Modifiers::default(),
-            last_frame: std::time::Instant::now(),
+            waker_set: false,
+            last_pointer: None,
             report_resize,
             rdp_scale,
             resize_want: (0, 0),
@@ -128,11 +130,15 @@ impl RemoteTab {
         }
     }
 
-    /// Draws the tab and processes input. Schedules the next repaint adaptively:
-    /// at video rate while frames are arriving, but only a slow idle poll when the
-    /// remote screen is static — so staring at an idle remote costs almost nothing.
-    /// Input still triggers immediate repaints, so interaction stays snappy.
+    /// Draws the tab and processes input. The backend wakes the UI whenever a new
+    /// frame is ready or the session ends, so a static remote screen costs no
+    /// repaints at all; input triggers repaints as usual.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
+        if !self.waker_set {
+            let ctx = ui.ctx().clone();
+            self.handle.set_waker(move || ctx.request_repaint());
+            self.waker_set = true;
+        }
         for ev in self.handle.poll_events() {
             match ev {
                 RemoteEvent::Resized(w, h) => {
@@ -148,14 +154,11 @@ impl RemoteTab {
             }
         }
 
-        if self.sync_texture(ui) {
-            self.last_frame = std::time::Instant::now();
-        }
-        // Poll briskly for ~0.4s after the last frame (covers continuous video),
-        // then drop to a slow idle poll so a static remote screen isn't repainting
-        // the whole UI 30×/second for nothing.
-        let recent = self.last_frame.elapsed() < std::time::Duration::from_millis(400);
-        let delay = if recent { 16 } else { 150 };
+        self.sync_texture(ui);
+        // The backend's waker drives repaints. Only a frame skipped because the
+        // backend held the lock needs a quick retry; otherwise a slow safety poll.
+        let pending = self.handle.try_with_frame(|f| f.seq != self.last_seq).unwrap_or(true);
+        let delay = if pending { 16 } else { 1000 };
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(delay));
 
         if let Status::Ended(msg) = &self.status {
@@ -260,7 +263,9 @@ impl RemoteTab {
             if self.size == (0, 0) {
                 self.size = (frame.width as u16, frame.height as u16);
             }
-            Some(egui::ColorImage::from_rgba_unmultiplied(
+            // The backends always deliver opaque pixels (alpha 255), for which
+            // premultiplied == unmultiplied; this skips a per-pixel conversion.
+            Some(egui::ColorImage::from_rgba_premultiplied(
                 [frame.width, frame.height],
                 &frame.rgba,
             ))
@@ -314,8 +319,10 @@ impl RemoteTab {
         // Only send when something changed, to avoid flooding the server.
         if mask != self.buttons {
             self.buttons = mask;
+            self.last_pointer = Some((x, y));
             self.handle.send_input(RemoteInput::Pointer { x, y, buttons: mask });
-        } else if resp.hovered() {
+        } else if resp.hovered() && self.last_pointer != Some((x, y)) {
+            self.last_pointer = Some((x, y));
             self.handle.send_input(RemoteInput::Pointer { x, y, buttons: mask });
         }
 

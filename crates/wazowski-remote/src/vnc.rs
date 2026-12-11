@@ -102,6 +102,7 @@ pub(crate) async fn run(
         let _ = ev_tx.send(RemoteEvent::Error(friendly_error(&e.to_string())));
     }
     let _ = ev_tx.send(RemoteEvent::Disconnected);
+    crate::wake_ui(&frame);
 }
 
 /// Rewrites known low-level errors into something the user can act on.
@@ -126,6 +127,7 @@ async fn run_inner(
     let mut local = Local::default();
     let mut refresh = Instant::now();
     let mut was_active = true;
+    let mut last_activity = Instant::now();
     let _ = client.input(X11Event::Refresh).await;
 
     loop {
@@ -157,13 +159,17 @@ async fn run_inner(
                 RemoteInput::Resize { .. } => continue,
             };
             let _ = client.input(x11).await;
+            last_activity = Instant::now();
         }
 
         // Drain all currently-available protocol events into the local buffer.
         let mut dirty = false;
         loop {
             match client.poll_event().await {
-                Ok(Some(ev)) => dirty |= apply(ev, &mut local, ev_tx),
+                Ok(Some(ev)) => {
+                    dirty |= apply(ev, &mut local, ev_tx);
+                    last_activity = Instant::now();
+                }
                 Ok(None) => break,
                 Err(e) => return Err(anyhow::anyhow!(e.to_string())),
             }
@@ -181,14 +187,23 @@ async fn run_inner(
             guard.rgba.clear();
             guard.rgba.extend_from_slice(&local.rgba);
             guard.seq = guard.seq.wrapping_add(1);
+            drop(guard);
+            crate::wake_ui(frame);
         }
 
         if is_active && refresh.elapsed() >= Duration::from_millis(33) {
             let _ = client.input(X11Event::Refresh).await;
             refresh = Instant::now();
         }
-        // Poll briskly while visible; idle slowly while hidden.
-        let idle = if is_active { 2 } else { 100 };
+        // Poll briskly while the screen or input is busy, back off once it's been
+        // quiet for a moment (~65 wakeups/s instead of ~500), and idle slowly
+        // while hidden.
+        let busy = last_activity.elapsed() < Duration::from_millis(250);
+        let idle = match (is_active, busy) {
+            (false, _) => 100,
+            (true, true) => 2,
+            (true, false) => 15,
+        };
         tokio::time::sleep(Duration::from_millis(idle)).await;
     }
 

@@ -30,6 +30,9 @@ pub struct Terminal {
     pub(crate) scroll_remainder: f32,
     /// Set when we asked egui for the clipboard, so the next paste event is a real paste.
     pub(crate) paste_requested: bool,
+    /// Highlight-rule matches per distinct row text, so the regexes only run on
+    /// rows that changed (see `view::HighlightCache`).
+    pub(crate) highlight_cache: crate::view::HighlightCache,
     /// User input recorded since the last drain, for multi-exec broadcast.
     broadcast_buf: Vec<u8>,
     /// When set, this terminal is skipped while multi-exec broadcast is on.
@@ -94,6 +97,7 @@ impl Terminal {
             cwd: None,
             osc_buf: Vec::new(),
             paste_requested: false,
+            highlight_cache: Default::default(),
         }
     }
 

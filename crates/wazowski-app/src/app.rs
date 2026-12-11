@@ -1347,6 +1347,9 @@ pub struct App {
     /// sidebar's "Serial connections" group.
     serial_ports: Vec<SerialDevice>,
     serial_ports_at: std::time::Instant,
+    /// In-flight serial device scan (a udev/sysfs or registry walk — kept off
+    /// the UI thread).
+    serial_ports_job: Option<network::Job<Vec<SerialDevice>>>,
     /// Whether the dark theme is active (the default).
     dark_mode: bool,
     /// Terminal highlight rules (regex → color).
@@ -1408,6 +1411,12 @@ pub struct App {
     /// Whether a local `tmux` binary was found. `None` until first checked; the
     /// value (and tmux's version banner) is cached so detection runs once.
     tmux_version: Option<Option<String>>,
+    /// In-flight local tmux detect+list job: `(version if it was detected,
+    /// session list or error)`. Runs off the UI thread (`tmux` is a process).
+    tmux_local_job: Option<network::Job<TmuxLocalResult>>,
+    /// A refresh was asked for while a job was running (e.g. right after a
+    /// rename/kill): start another when it lands, so the list isn't stale.
+    tmux_local_again: bool,
     /// When the local tmux list was last refreshed, driving the auto-poll.
     tmux_last_refresh: Option<std::time::Instant>,
     /// Cached remote tmux sessions (for the active SSH tab's host).
@@ -1670,6 +1679,9 @@ struct AdminTask {
     restart_required: bool,
 }
 
+/// Result of a local tmux refresh job: `(version if detection ran, sessions)`.
+type TmuxLocalResult = (Option<Option<String>>, Result<Vec<wazowski_core::tmux::TmuxSession>, String>);
+
 /// Which session store an action targets.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum StoreId {
@@ -1838,8 +1850,9 @@ impl App {
             sidebar_collapsed: false,
             network: NetworkState::default(),
             webtools: WebToolsState::default(),
-            serial_ports: sorted_serial_devices(),
+            serial_ports: Vec::new(),
             serial_ports_at: std::time::Instant::now(),
+            serial_ports_job: Some(network::spawn_job(sorted_serial_devices)),
             dark_mode,
             highlights: HighlightStore::load_or_default(),
             settings_category: SettingsCategory::General,
@@ -1870,6 +1883,8 @@ impl App {
             tmux_local: Vec::new(),
             tmux_local_err: None,
             tmux_version: None,
+            tmux_local_job: None,
+            tmux_local_again: false,
             tmux_last_refresh: None,
             tmux_remote: Vec::new(),
             tmux_remote_err: None,
@@ -2701,8 +2716,8 @@ impl App {
             let auto_refresh = self.tabs[index]
                 .session_id
                 .as_ref()
-                .and_then(|id| self.find_session_anywhere(id))
-                .is_some_and(|(_, s)| s.sftp_auto_refresh);
+                .and_then(|id| self.find_session_ref(id))
+                .is_some_and(|s| s.sftp_auto_refresh);
             let TabContent::Connecting(c) = &mut self.tabs[index].content else { continue };
             let Some(pending) = &c.pending else { continue };
             pending.drain_log(&mut c.log);
@@ -2743,8 +2758,11 @@ impl App {
                 }
             }
         }
+        // The worker repaints when it finishes or needs a prompt; this paced
+        // repaint only keeps the live handshake log scrolling meanwhile (it was
+        // an every-frame repaint loop).
         if any_active {
-            ctx.request_repaint();
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
 
@@ -3104,28 +3122,55 @@ impl App {
     /// Re-reads the local tmux session list, caching the result (or the error)
     /// for the tmux pane. Detects the `tmux` binary once and remembers the
     /// outcome. Cheap enough to call on a short interval.
+    /// Starts a background refresh of the local tmux session list (detecting
+    /// tmux first if not yet known). The result is folded in by
+    /// [`Self::poll_tmux_local`].
     fn refresh_tmux_local(&mut self) {
-        if self.tmux_version.is_none() {
-            self.tmux_version = Some(wazowski_core::tmux::detect_local());
-        }
-        // No tmux binary → nothing to list; the pane shows an install hint.
-        if matches!(self.tmux_version, Some(None)) {
-            self.tmux_local.clear();
-            self.tmux_local_err = None;
-            self.tmux_last_refresh = Some(std::time::Instant::now());
+        // Counts as a refresh now, so the auto-poll doesn't re-fire meanwhile.
+        self.tmux_last_refresh = Some(std::time::Instant::now());
+        if self.tmux_local_job.is_some() {
+            self.tmux_local_again = true;
             return;
         }
-        match wazowski_core::tmux::local_sessions() {
+        let detect = self.tmux_version.is_none();
+        let known_missing = matches!(self.tmux_version, Some(None));
+        self.tmux_local_job = Some(network::spawn_job(move || {
+            let version = detect.then(wazowski_core::tmux::detect_local);
+            // No tmux binary → nothing to list; the pane shows an install hint.
+            let missing = known_missing || matches!(version, Some(None));
+            let list = if missing {
+                Ok(Vec::new())
+            } else {
+                wazowski_core::tmux::local_sessions().map_err(|e| e.to_string())
+            };
+            (version, list)
+        }));
+    }
+
+    /// Folds in a finished local tmux refresh.
+    fn poll_tmux_local(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.tmux_local_job else { return };
+        let Some((version, list)) = job.poll() else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            return;
+        };
+        self.tmux_local_job = None;
+        if let Some(version) = version {
+            self.tmux_version = Some(version);
+        }
+        match list {
             Ok(sessions) => {
                 self.tmux_local = sessions;
                 self.tmux_local_err = None;
             }
             Err(e) => {
                 self.tmux_local.clear();
-                self.tmux_local_err = Some(e.to_string());
+                self.tmux_local_err = Some(e);
             }
         }
-        self.tmux_last_refresh = Some(std::time::Instant::now());
+        if std::mem::take(&mut self.tmux_local_again) {
+            self.refresh_tmux_local();
+        }
     }
 
     /// Opens a terminal tab attached to a local tmux session. Detaching (or the
@@ -5095,7 +5140,8 @@ impl App {
     /// and **Remote** (the active SSH tab's host — wired up in a later phase).
     /// Clicking a session attaches to it in a new terminal tab.
     fn sidebar_tmux(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        // Fold in any finished remote list/action jobs first.
+        // Fold in any finished local/remote list and action jobs first.
+        self.poll_tmux_local(ctx);
         self.poll_tmux_remote();
 
         // Auto-poll: tmux can't push list changes, so refresh on a short interval
@@ -7038,8 +7084,7 @@ impl App {
             .iter()
             .map(|t| {
                 let sid = t.session_id.as_deref()?;
-                let (_, session) = self.find_session_anywhere(sid)?;
-                session_text_color(&session)
+                session_text_color(self.find_session_ref(sid)?)
             })
             .collect();
         let serial_baud = self.active_serial_baud();
@@ -7484,7 +7529,9 @@ impl App {
             .map(|f| SearchQuery { needle: f.query.clone(), case_sensitive: f.case_sensitive });
         let mut broadcast_src: Option<(u64, Vec<u8>)> = None;
         let mut connect_recent: Option<(StoreId, String)> = None;
-        let recents = self.recent_sessions();
+        // Only the empty (no-tab) screen lists recents; skip the lookups otherwise.
+        let recents =
+            if self.tabs.get(active).is_none() { self.recent_sessions() } else { Vec::new() };
         // Sessions that can be moved into a split pane: other single-terminal tabs.
         let targets: Vec<SwapTarget> = self
             .tabs
@@ -13516,10 +13563,22 @@ impl eframe::App for App {
         if self.settings.auto_backup_due() && Vault::exists(&self.vault_path) {
             self.run_vault_backup(false);
         }
-        // Refresh the serial device list for the sidebar every few seconds.
-        if self.serial_ports_at.elapsed() >= std::time::Duration::from_secs(3) {
-            self.serial_ports = sorted_serial_devices();
-            self.serial_ports_at = std::time::Instant::now();
+        // Refresh the serial device list for the sidebar every few seconds, on a
+        // worker thread.
+        match &self.serial_ports_job {
+            Some(job) => {
+                if let Some(devices) = job.poll() {
+                    self.serial_ports = devices;
+                    self.serial_ports_job = None;
+                    self.serial_ports_at = std::time::Instant::now();
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+            }
+            None if self.serial_ports_at.elapsed() >= std::time::Duration::from_secs(3) => {
+                self.serial_ports_job = Some(network::spawn_job(sorted_serial_devices));
+            }
+            None => {}
         }
         // Keep server logs flowing and repaint while any server runs.
         if self.poll_servers() {
@@ -13600,9 +13659,10 @@ impl eframe::App for App {
         let pref = self.tabs.get(self.active).and_then(|t| {
             Some((t.session_id.clone()?, t.files.as_ref()?.auto_refresh()))
         });
+        // Compare by reference first; only clone the session when it changed.
         if let Some((sid, current)) = pref
+            && self.find_session_ref(&sid).is_some_and(|s| s.sftp_auto_refresh != current)
             && let Some((store, mut session)) = self.find_session_anywhere(&sid)
-            && session.sftp_auto_refresh != current
         {
             session.sftp_auto_refresh = current;
             let _ = self.store_upsert(&store, session);
@@ -13811,9 +13871,8 @@ impl<'a> FolderNode<'a> {
     /// Sorts this node's sessions (and, recursively, its descendants') by display
     /// name, case-insensitively, so the tree is always in alphanumeric order.
     fn sort_sessions(&mut self) {
-        self.sessions.sort_by(|a, b| {
-            a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.name.cmp(&b.name))
-        });
+        // Cached key: lowercase each name once, not twice per comparison.
+        self.sessions.sort_by_cached_key(|s| (s.name.to_lowercase(), s.name.clone()));
         for child in self.children.values_mut() {
             child.sort_sessions();
         }
@@ -13822,9 +13881,7 @@ impl<'a> FolderNode<'a> {
     /// Child folders in case-insensitive alphanumeric order of their segment name.
     fn sorted_children(&self) -> Vec<(&String, &FolderNode<'a>)> {
         let mut children: Vec<_> = self.children.iter().collect();
-        children.sort_by(|(a, _), (b, _)| {
-            a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b))
-        });
+        children.sort_by_cached_key(|(name, _)| (name.to_lowercase(), (*name).clone()));
         children
     }
 }
@@ -13853,9 +13910,18 @@ fn render_store(
     // Build a nested tree; folder paths synthesize their ancestor nodes. When a
     // filter is active, only sessions whose name matches are included (and empty
     // folders are hidden below).
-    let folders = sessions.folders();
+    // The move/copy destinations already list this store's folders; reuse that
+    // rather than rebuilding the set a second time every frame.
+    let owned;
+    let folders: &[String] = match destinations.iter().find(|d| &d.store == store) {
+        Some(d) => &d.folders,
+        None => {
+            owned = sessions.folders();
+            &owned
+        }
+    };
     let mut root = FolderNode::default();
-    for folder in &folders {
+    for folder in folders {
         root.at(folder);
     }
     for session in sessions.all() {
@@ -14167,7 +14233,7 @@ impl MacroNode {
 
     fn sorted_children(&self) -> Vec<(&String, &MacroNode)> {
         let mut c: Vec<_> = self.children.iter().collect();
-        c.sort_by(|(a, _), (b, _)| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
+        c.sort_by_cached_key(|(name, _)| (name.to_lowercase(), (*name).clone()));
         c
     }
 }

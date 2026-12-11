@@ -91,6 +91,9 @@ pub struct FileBrowser {
     temp_dir: PathBuf,
     /// Remote files opened locally, watched for edits.
     open_files: Vec<OpenFile>,
+    /// When opened files were last checked for local edits (throttles the stat
+    /// calls; the panel used to stat every file every frame).
+    open_files_checked: Option<std::time::Instant>,
     /// Whether to periodically re-list the current directory.
     auto_refresh: bool,
     /// When the directory was last (auto-)refreshed.
@@ -120,6 +123,7 @@ impl FileBrowser {
             new_folder: None,
             temp_dir,
             open_files: Vec::new(),
+            open_files_checked: None,
             auto_refresh: false,
             last_refresh: std::time::Instant::now(),
             duplicate: None,
@@ -488,6 +492,10 @@ impl FileBrowser {
     /// Flags any opened file whose temp copy has changed (mtime or size) since
     /// last seen.
     fn watch_open_files(&mut self) {
+        if self.open_files_checked.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(500)) {
+            return;
+        }
+        self.open_files_checked = Some(std::time::Instant::now());
         for f in &mut self.open_files {
             if f.changed {
                 continue;

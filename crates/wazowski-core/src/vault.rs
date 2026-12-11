@@ -359,7 +359,7 @@ impl Vault {
                 category: e.secret.category(),
             })
             .collect();
-        v.sort_by_key(|e| e.name.to_lowercase());
+        v.sort_by_cached_key(|e| e.name.to_lowercase());
         v
     }
 
