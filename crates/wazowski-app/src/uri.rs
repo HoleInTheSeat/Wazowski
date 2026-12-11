@@ -51,13 +51,16 @@ fn strip_scheme<'a>(s: &'a str, scheme: &str) -> Option<&'a str> {
         .then(|| &s[scheme.len()..])
 }
 
-/// Splits `host[:port]`, honouring a bracketed IPv6 literal.
-fn split_host_port(hostport: &str) -> Option<(String, Option<u16>)> {
+/// Splits `host[:port]`, honouring a bracketed IPv6 literal (`[::1]:2222`).
+/// A bare IPv6 address (more than one colon, no brackets) is all host, no port.
+pub(crate) fn split_host_port(hostport: &str) -> Option<(String, Option<u16>)> {
     if let Some(rest) = hostport.strip_prefix('[') {
         // [ipv6] optionally followed by :port
         let (h, after) = rest.split_once(']')?;
         let port = after.strip_prefix(':').and_then(|p| p.parse().ok());
         Some((h.to_string(), port))
+    } else if hostport.matches(':').count() > 1 {
+        Some((hostport.to_string(), None))
     } else {
         match hostport.rsplit_once(':') {
             Some((h, p)) => match p.parse::<u16>() {

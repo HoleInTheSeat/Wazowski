@@ -1,4 +1,4 @@
-use std::sync::mpsc::{Receiver, SyncSender};
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::path::PathBuf;
 use std::thread;
@@ -141,7 +141,10 @@ pub fn connect(
     params: ConnectParams,
     wake: impl Fn() + Send + 'static,
 ) -> Result<(SshBackend, Receiver<BackendEvent>), ConnectError> {
-    let (out_tx, out_rx) = std::sync::mpsc::sync_channel(256);
+    // Unbounded on purpose: the pump loop below is async and also serves SFTP and
+    // exec requests, so it must never block on a slow consumer. The UI drains
+    // every terminal each frame (visible or not), so this doesn't pile up.
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
     let (cmd_tx, cmd_rx) = unbounded_channel();
     let (sftp_tx, sftp_rx) = unbounded_channel();
     let (exec_tx, exec_rx) = unbounded_channel();
@@ -191,7 +194,7 @@ pub fn connect(
 async fn session_task(
     params: ConnectParams,
     wake: impl Fn() + Send,
-    out: SyncSender<BackendEvent>,
+    out: Sender<BackendEvent>,
     cmds: UnboundedReceiver<Cmd>,
     sftp: UnboundedReceiver<SftpRequest>,
     exec: UnboundedReceiver<ExecRequest>,
@@ -414,7 +417,7 @@ async fn pump(
     handle: Handle<Handler>,
     params: ConnectParams,
     wake: &(impl Fn() + Send),
-    out: &SyncSender<BackendEvent>,
+    out: &Sender<BackendEvent>,
     mut cmds: UnboundedReceiver<Cmd>,
     mut sftp_rx: UnboundedReceiver<SftpRequest>,
     mut exec_rx: UnboundedReceiver<ExecRequest>,
@@ -498,7 +501,7 @@ async fn pump(
             },
             msg = channel.wait() => match msg {
                 Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
-                    // A full output channel means the terminal is gone; stop.
+                    // A closed output channel means the terminal is gone; stop.
                     if out.send(BackendEvent::Output(data.to_vec())).is_err() {
                         return Ok(());
                     }

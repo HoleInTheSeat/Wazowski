@@ -139,14 +139,24 @@ impl Terminal {
 
     /// Feeds pending backend output into the emulator. Called each frame by [`crate::TerminalView`].
     pub fn process(&mut self, ctx: &egui::Context) {
-        while let Ok(event) = self.output.try_recv() {
+        // Parse at most this much per call, so a large backlog (e.g. a hidden
+        // tab that ran a noisy build) can't stall one frame; the rest is picked
+        // up on the next frame, which we request.
+        const MAX_BYTES_PER_CALL: usize = 4 * 1024 * 1024;
+        let mut parsed = 0;
+        while parsed < MAX_BYTES_PER_CALL {
+            let Ok(event) = self.output.try_recv() else { break };
             match event {
                 BackendEvent::Output(bytes) => {
+                    parsed += bytes.len();
                     self.scan_cwd(&bytes);
                     self.parser.advance(&mut self.term, &bytes);
                 }
                 BackendEvent::Exited => self.exited = true,
             }
+        }
+        if parsed >= MAX_BYTES_PER_CALL {
+            ctx.request_repaint();
         }
 
         let events: Vec<Event> = self.term_events.try_iter().collect();

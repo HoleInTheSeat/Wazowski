@@ -53,6 +53,12 @@ strip = true
 lto = "fat"
 codegen-units = 1
 
+# Optimize dependencies (egui, alacritty_terminal, regex, the RDP codecs…) even
+# in debug builds, so `cargo run` is usable. Our own crates stay at opt-level 0
+# for fast rebuilds and full debug info; dependencies rarely rebuild.
+[profile.dev.package."*"]
+opt-level = 2
+
 # Vendored vnc-rs with VncClient::new / AuthHelper exposed, so wazowski-remote can
 # run the RFB handshake itself (needed for VeNCrypt + TLS, which upstream lacks).
 [patch.crates-io]

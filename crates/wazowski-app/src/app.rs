@@ -3791,6 +3791,18 @@ impl App {
     }
 
     /// Polls the background update check / download workers and advances the UI.
+    /// Drains output for every terminal, not just the visible ones (the visible
+    /// pane also processes as it draws; a second call is a cheap no-op). Without
+    /// this, a background tab's output piles up unbounded and its session's
+    /// exit goes unnoticed until the tab is shown.
+    fn process_hidden_terminals(&mut self, ctx: &egui::Context) {
+        for tab in &mut self.tabs {
+            if let TabContent::Terminal(panes) = &mut tab.content {
+                panes.for_each(|t| t.process(ctx));
+            }
+        }
+    }
+
     fn poll_updates(&mut self, ctx: &egui::Context) {
         if let Some(check) = &self.update_check {
             if let Some(outcome) = check.take() {
@@ -4403,11 +4415,12 @@ impl App {
             // Low-port permission (Linux).
             if let Some(granted) = checks.low_port {
                 status(ui, "Low-port permission (bind < 1024)", granted);
-                if !granted
-                    && wazowski_servers::low_port_setcap_command().is_some()
-                    && ui.button("Grant").clicked()
-                {
-                    *action = Some(ExtrasAction::GrantLowPort);
+                // Exactly one widget per cell: a shown-but-unclicked button must
+                // not also add an empty label (that pushed the row out of line).
+                if !granted && wazowski_servers::low_port_setcap_command().is_some() {
+                    if ui.button("Grant").clicked() {
+                        *action = Some(ExtrasAction::GrantLowPort);
+                    }
                 } else {
                     ui.label("");
                 }
@@ -4415,13 +4428,14 @@ impl App {
             }
             // iperf3.
             status(ui, "iperf3 (bandwidth server)", checks.iperf3);
-            if !checks.iperf3
-                && wazowski_servers::iperf_install_command().is_some()
-                && ui.button("Install").clicked()
-            {
-                *action = Some(ExtrasAction::InstallIperf);
-            } else {
+            if checks.iperf3 {
                 ui.label("");
+            } else if wazowski_servers::iperf_install_command().is_some() {
+                if ui.button("Install").clicked() {
+                    *action = Some(ExtrasAction::InstallIperf);
+                }
+            } else {
+                ui.label(RichText::new("install iperf3 to run the bandwidth server").weak());
             }
             ui.end_row();
             // Printing.
@@ -13596,6 +13610,7 @@ impl eframe::App for App {
 
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.central(ui));
 
+        self.process_hidden_terminals(&ctx);
         self.poll_updates(&ctx);
         self.show_dialog(&ctx);
 
@@ -14911,18 +14926,18 @@ fn parse_target(input: &str) -> Result<Session, String> {
     let (user, rest) = input
         .split_once('@')
         .ok_or_else(|| "Use the form user@host or user@host:port.".to_string())?;
-    let (host, port) = match rest.rsplit_once(':') {
-        Some((host, port)) => {
-            let port = port.parse().map_err(|_| "The port must be a number.".to_string())?;
-            (host, port)
-        }
-        None => (rest, 22u16),
-    };
+    // Shared with ssh:// URI parsing, so IPv6 works: user@::1, user@[::1]:2222.
+    let (host, port) = crate::uri::split_host_port(rest)
+        .ok_or_else(|| "Close the IPv6 address with ']', e.g. user@[::1]:22.".to_string())?;
+    // With a single colon, a host that kept it means the port wasn't a number.
+    if host.contains(':') && rest.matches(':').count() == 1 {
+        return Err("The port must be a number.".into());
+    }
     if user.is_empty() || host.is_empty() {
         return Err("Both a username and a host are required.".into());
     }
-    let mut session = Session::new(rest, host, user);
-    session.port = port;
+    let mut session = Session::new(rest, &host, user);
+    session.port = port.unwrap_or(22);
     Ok(session)
 }
 
@@ -15405,6 +15420,21 @@ fn step_editor(ui: &mut egui::Ui, step: &mut Step) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_connect_parses_hosts_ports_and_ipv6() {
+        let t = |s: &str| parse_target(s).map(|x| (x.host, x.port));
+        assert_eq!(t("me@box"), Ok(("box".into(), 22)));
+        assert_eq!(t("me@box:2222"), Ok(("box".into(), 2222)));
+        assert_eq!(t("me@::1"), Ok(("::1".into(), 22)));
+        assert_eq!(t("me@fe80::1:2"), Ok(("fe80::1:2".into(), 22)));
+        assert_eq!(t("me@[::1]:2222"), Ok(("::1".into(), 2222)));
+        assert_eq!(t("me@[::1]"), Ok(("::1".into(), 22)));
+        assert!(t("me@box:abc").is_err());
+        assert!(t("me@[::1").is_err());
+        assert!(t("box").is_err());
+        assert!(t("@box").is_err());
+    }
 
     #[test]
     fn physical_key_fallback_matches_shifted_number() {
