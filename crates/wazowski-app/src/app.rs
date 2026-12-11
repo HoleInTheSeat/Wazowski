@@ -29,6 +29,7 @@ use crate::highlights::{HighlightStore, HighlightRule};
 use crate::icons;
 use crate::keybinds::{Action, Keymap, format_shortcut, parse_shortcut};
 use crate::macros::{Macro, MacroStore, Step, chord_to_bytes};
+use crate::dialogs::{self, Choice, autofocus, entered};
 use crate::jobs;
 use crate::network::{self, HostHit, LocalPort, PortHit, ScanHandle};
 use crate::panes::{Home, PaneAction, Panes, SplitDir, SwapTarget};
@@ -670,6 +671,25 @@ impl VaultState {
 
 /// A modal dialog, at most one at a time.
 /// The stage of the software-update dialog.
+/// The description box and icon/color picker shared by the New/Edit folder dialogs.
+fn folder_extras(
+    ui: &mut egui::Ui,
+    id: &str,
+    icon: &mut String,
+    color: &mut Option<[u8; 3]>,
+    description: &mut String,
+) {
+    ui.add_space(6.0);
+    ui.add(
+        egui::TextEdit::multiline(description)
+            .desired_rows(2)
+            .desired_width(f32::INFINITY)
+            .hint_text("Optional description (shown on hover; travels in the .folder)"),
+    );
+    ui.add_space(6.0);
+    appearance_picker(ui, id, icon, color, "📁");
+}
+
 /// Draws the "update available" badge on the top-right corner of the menu icon.
 fn paint_update_dot(ui: &egui::Ui, rect: egui::Rect, color: Option<Color32>) {
     let Some(color) = color else { return };
@@ -711,15 +731,19 @@ enum Dialog {
         icon: String,
         color: Option<[u8; 3]>,
         description: String,
+        error: Option<String>,
     },
     /// Edit a folder: rename it and/or change its icon/color/description, in one dialog.
     EditFolder {
         target: StoreId,
+        /// The folder's full path before editing.
         old: String,
+        /// Its own name (last path segment); renaming keeps it in place.
         name: String,
         icon: String,
         color: Option<[u8; 3]>,
         description: String,
+        error: Option<String>,
     },
     ConfirmDeleteVault,
     ConfirmQuit,
@@ -4171,7 +4195,7 @@ impl App {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         self.settings.vault_backup.last_backup = Some(std::time::SystemTime::now());
-        let _ = self.settings.save();
+        self.save_settings_or_report();
         let dest = dir.join(format!("vault-{stamp}.enc"));
         if let Err(e) = std::fs::copy(&self.vault_path, &dest) {
             self.error = Some(format!("Backup failed: {e}"));
@@ -4995,7 +5019,7 @@ impl App {
                         });
                     }
                     UpdatePhase::Error(e) => {
-                        ui.colored_label(Color32::LIGHT_RED, e);
+                        dialogs::error_label(ui, e);
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             if ui.button("Retry").clicked() {
@@ -5042,6 +5066,7 @@ impl App {
         }
     }
 
+    /// Saves settings, surfacing a failure in the error bar instead of dropping it.
     fn save_settings_or_report(&mut self) {
         if let Err(e) = self.settings.save() {
             self.error = Some(format!("Could not save settings: {e:#}"));
@@ -5393,7 +5418,7 @@ impl App {
                     } else {
                         if let Some(e) = &local_err {
                             ui.add_space(2.0);
-                            ui.colored_label(Color32::from_rgb(220, 120, 120), e);
+                            dialogs::error_label(ui, e);
                         } else if local.is_empty() {
                             ui.add_space(2.0);
                             ui.weak("No sessions");
@@ -5435,7 +5460,7 @@ impl App {
                     }
                     if let Some(e) = &remote_err {
                         ui.add_space(2.0);
-                        ui.colored_label(Color32::from_rgb(220, 120, 120), e);
+                        dialogs::error_label(ui, e);
                     } else if remote_loading {
                         ui.add_space(2.0);
                         ui.weak("Loading…");
@@ -6390,6 +6415,7 @@ impl App {
                     icon: String::new(),
                     color: None,
                     description: String::new(),
+                    error: None,
                 };
                 Ok(())
             }
@@ -6398,11 +6424,12 @@ impl App {
                 let description = self.store_folder_description(&store, &folder);
                 self.dialog = Dialog::EditFolder {
                     target: store,
-                    old: folder.clone(),
-                    name: folder,
+                    name: dialogs::split_folder(&folder).1.to_owned(),
+                    old: folder,
                     icon: style.as_ref().map(|s| s.icon.clone()).unwrap_or_default(),
                     color: style.and_then(|s| s.color),
                     description,
+                    error: None,
                 };
                 Ok(())
             }
@@ -7067,7 +7094,7 @@ impl App {
     /// Records a recently connected session and persists the change.
     fn remember_recent(&mut self, id: &str) {
         self.settings.remember_recent(id);
-        let _ = self.settings.save();
+        self.save_settings_or_report();
     }
 
     /// Finds a session by id in the local store or any shared source.
@@ -8369,7 +8396,7 @@ impl App {
                 ui.spinner();
             }
             if let Some(e) = &self.network.port_error {
-                ui.colored_label(ui.visuals().error_fg_color, e);
+                dialogs::error_label(ui, e);
             }
         });
         if let Some(s) = &self.network.ping_status {
@@ -8423,7 +8450,7 @@ impl App {
             }
         });
         if let Some(e) = &self.network.subnet_error {
-            ui.colored_label(ui.visuals().error_fg_color, e);
+            dialogs::error_label(ui, e);
         }
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for host in &self.network.subnet_hosts {
@@ -8639,7 +8666,7 @@ impl App {
             }
         });
         if let Some(e) = &self.webtools.json_error {
-            ui.colored_label(ui.visuals().error_fg_color, e);
+            dialogs::error_label(ui, e);
         }
         ui.separator();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -8657,7 +8684,7 @@ impl App {
             if !filter.is_empty() {
                 crate::settings::remember_in(&mut self.settings.jq_filters, &filter);
             }
-            let _ = self.settings.save();
+            self.save_settings_or_report();
             let headers = match self.bearer_from_vault(&self.webtools.json_token) {
                 Some(t) => vec![("Authorization".to_owned(), format!("Bearer {t}"))],
                 None => Vec::new(),
@@ -8767,7 +8794,7 @@ impl App {
             }
         });
         if let Some(e) = &self.webtools.api_error {
-            ui.colored_label(ui.visuals().error_fg_color, e);
+            dialogs::error_label(ui, e);
         }
         ui.separator();
         if let Some(resp) = &self.webtools.api_response {
@@ -8776,7 +8803,7 @@ impl App {
                 let color = if resp.status < 400 {
                     Color32::from_rgb(90, 200, 90)
                 } else {
-                    ui.visuals().error_fg_color
+                    dialogs::error_color(ui)
                 };
                 ui.label(RichText::new(format!("{} {}", resp.status, resp.status_text)).color(color).strong());
                 if ui.button("Copy body").clicked() {
@@ -8820,7 +8847,7 @@ impl App {
                 .filter(|b| !b.is_empty());
             let url = self.webtools.api_url.trim().to_owned();
             crate::settings::remember_in(&mut self.settings.api_urls, &url);
-            let _ = self.settings.save();
+            self.save_settings_or_report();
             let req = network::HttpRequest {
                 method: self.webtools.api_method.as_str().to_owned(),
                 url,
@@ -9471,113 +9498,74 @@ impl App {
 
     fn show_tmux_rename(&mut self, ctx: &egui::Context) {
         let Dialog::TmuxRename { scope, old, name, error } = &mut self.dialog else { return };
-        let (scope, old, mut name, mut error) = (*scope, old.clone(), name.clone(), error.clone());
-        let mut submit = false;
-        let mut cancel = false;
-        egui::Modal::new(egui::Id::unique("tmux-rename")).show(ctx, |ui| {
-            ui.set_width(340.0);
-            ui.heading("Rename tmux session");
-            ui.add_space(6.0);
-            ui.label(format!("Rename “{old}” to:"));
-            let resp = ui.text_edit_singleline(&mut name);
-            autofocus(ui, &resp);
-            if let Some(e) = &error {
-                ui.add_space(4.0);
-                ui.colored_label(Color32::from_rgb(220, 120, 120), e);
-            }
-            // Enter submits.
-            submit |= entered(ui, &resp);
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("Rename").clicked() {
-                    submit = true;
-                }
-                if ui.button("Cancel").clicked() {
-                    cancel = true;
-                }
-            });
-        });
-        if submit {
-            let new = name.trim().to_string();
-            if new.is_empty() {
-                error = Some("Name cannot be empty".into());
-            } else if new == old {
-                // No change — just close.
-                self.dialog = Dialog::None;
+        let (scope, old) = (*scope, old.clone());
+        let label = format!("Rename “{old}” to:");
+        let choice = dialogs::name_prompt(
+            ctx, "tmux-rename", "Rename tmux session", &label, name, error.as_deref(), |_| {}, "Rename",
+        );
+        let new = name.trim().to_owned();
+        match choice {
+            Choice::Open => return,
+            Choice::Cancel => {}
+            Choice::Ok if new.is_empty() => {
+                *error = Some("Name cannot be empty".into());
                 return;
-            } else {
-                match scope {
-                    TmuxScope::Local => {
-                        if let Err(e) = wazowski_core::tmux::local_rename(&old, &new) {
-                            error = Some(e.to_string());
-                        } else {
+            }
+            // No change — just close.
+            Choice::Ok if new == old => {}
+            Choice::Ok => {
+                let failure = match scope {
+                    TmuxScope::Local => match wazowski_core::tmux::local_rename(&old, &new) {
+                        Ok(()) => {
                             self.refresh_tmux_local();
-                            self.dialog = Dialog::None;
-                            return;
+                            None
                         }
-                    }
+                        Err(e) => Some(e.to_string()),
+                    },
                     TmuxScope::Remote => {
                         let cmd = wazowski_core::tmux::remote_rename_command(&old, &new);
-                        if self.start_remote_tmux_cmd(cmd) {
-                            self.dialog = Dialog::None;
-                            return;
-                        }
-                        error = Some("No active SSH session.".into());
+                        (!self.start_remote_tmux_cmd(cmd)).then(|| "No active SSH session.".to_owned())
                     }
+                };
+                if let Some(e) = failure {
+                    if let Dialog::TmuxRename { error, .. } = &mut self.dialog {
+                        *error = Some(e);
+                    }
+                    return;
                 }
             }
         }
-        if cancel {
-            self.dialog = Dialog::None;
-            return;
-        }
-        // Write any edits / error back into the live dialog state.
-        if let Dialog::TmuxRename { name: n, error: err, .. } = &mut self.dialog {
-            *n = name;
-            *err = error;
-        }
+        self.dialog = Dialog::None;
     }
 
     fn show_tmux_new(&mut self, ctx: &egui::Context) {
         let Dialog::TmuxNew { scope, name, switch, error } = &mut self.dialog else { return };
-        let (scope, mut name, mut switch, mut error) =
-            (*scope, name.clone(), *switch, error.clone());
-        let mut submit = false;
-        let mut cancel = false;
-        egui::Modal::new(egui::Id::unique("tmux-new")).show(ctx, |ui| {
-            ui.set_width(340.0);
-            ui.heading("New tmux session");
-            ui.add_space(6.0);
-            ui.label("Session name:");
-            let resp = ui.text_edit_singleline(&mut name);
-            autofocus(ui, &resp);
-            ui.add_space(6.0);
-            ui.checkbox(&mut switch, "Switch to it after creating");
-            if let Some(e) = &error {
-                ui.add_space(4.0);
-                ui.colored_label(Color32::from_rgb(220, 120, 120), e);
+        let scope = *scope;
+        let choice = dialogs::name_prompt(
+            ctx,
+            "tmux-new",
+            "New tmux session",
+            "Session name:",
+            name,
+            error.as_deref(),
+            |ui| {
+                ui.add_space(6.0);
+                ui.checkbox(switch, "Switch to it after creating");
+            },
+            "Create",
+        );
+        let (new, switch) = (name.trim().to_owned(), *switch);
+        match choice {
+            Choice::Open => return,
+            Choice::Cancel => {}
+            Choice::Ok if new.is_empty() => {
+                *error = Some("Name cannot be empty".into());
+                return;
             }
-            submit |= entered(ui, &resp);
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("Create").clicked() {
-                    submit = true;
-                }
-                if ui.button("Cancel").clicked() {
-                    cancel = true;
-                }
-            });
-        });
-        if submit {
-            let new = name.trim().to_string();
-            if new.is_empty() {
-                error = Some("Name cannot be empty".into());
-            } else {
-                match scope {
-                    TmuxScope::Local => {
-                        if let Err(e) = wazowski_core::tmux::local_new_detached(&new) {
-                            error = Some(e.to_string());
-                        } else {
+            Choice::Ok => {
+                let failure = match scope {
+                    TmuxScope::Local => match wazowski_core::tmux::local_new_detached(&new) {
+                        Ok(()) => {
                             self.refresh_tmux_local();
                             self.dialog = Dialog::None;
                             // Open a tab attached to the new session.
@@ -9586,55 +9574,46 @@ impl App {
                             }
                             return;
                         }
-                    }
+                        Err(e) => e.to_string(),
+                    },
                     TmuxScope::Remote => {
                         let cmd = wazowski_core::tmux::remote_new_command(&new);
                         if self.start_remote_tmux_cmd(cmd) {
-                            self.dialog = Dialog::None;
                             // Attach once the (async) create completes — see
                             // poll_tmux_remote.
                             self.tmux_attach_after_create = switch.then(|| new.clone());
+                            self.dialog = Dialog::None;
                             return;
                         }
-                        error = Some("No active SSH session.".into());
+                        "No active SSH session.".to_owned()
                     }
+                };
+                if let Dialog::TmuxNew { error, .. } = &mut self.dialog {
+                    *error = Some(failure);
                 }
+                return;
             }
         }
-        if cancel {
-            self.dialog = Dialog::None;
-            return;
-        }
-        if let Dialog::TmuxNew { name: n, switch: s, error: err, .. } = &mut self.dialog {
-            *n = name;
-            *s = switch;
-            *err = error;
-        }
+        self.dialog = Dialog::None;
     }
 
     fn show_confirm_tmux_kill(&mut self, ctx: &egui::Context) {
         let Dialog::ConfirmTmuxKill { scope, name } = &self.dialog else { return };
         let (scope, name) = (*scope, name.clone());
-        let mut kill = false;
-        let mut cancel = false;
-        egui::Modal::new(egui::Id::unique("confirm-tmux-kill")).show(ctx, |ui| {
-            ui.set_width(360.0);
-            ui.heading("Terminate tmux session?");
-            ui.add_space(6.0);
-            ui.label(format!(
-                "Terminate “{name}”? Everything running in it is killed and any attached clients are detached. This can't be undone."
-            ));
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("Terminate").clicked() {
-                    kill = true;
-                }
-                if ui.button("Cancel").clicked() {
-                    cancel = true;
-                }
-            });
-        });
-        if kill {
+        let choice = dialogs::confirm(
+            ctx,
+            "tmux-kill",
+            360.0,
+            "Terminate tmux session?",
+            |ui| {
+                ui.label(format!(
+                    "Terminate “{name}”? Everything running in it is killed and any attached \
+                     clients are detached. This can't be undone."
+                ));
+            },
+            "Terminate",
+        );
+        if choice == Choice::Ok {
             match scope {
                 TmuxScope::Local => {
                     if let Err(e) = wazowski_core::tmux::local_kill(&name) {
@@ -9649,9 +9628,8 @@ impl App {
                     }
                 }
             }
-            self.dialog = Dialog::None;
         }
-        if cancel {
+        if choice != Choice::Open {
             self.dialog = Dialog::None;
         }
     }
@@ -9840,7 +9818,7 @@ impl App {
                 }
                 if let Some(err) = &form.error {
                     ui.add_space(4.0);
-                    ui.colored_label(Color32::LIGHT_RED, err);
+                    dialogs::error_label(ui, err);
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -9919,7 +9897,7 @@ impl App {
                     });
                 }
                 if let Some(err) = &form.error {
-                    ui.colored_label(ui.visuals().error_fg_color, err);
+                    dialogs::error_label(ui, err);
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -10229,7 +10207,7 @@ impl App {
                     }
                 });
                 if let Some(err) = &form.error {
-                    ui.colored_label(ui.visuals().error_fg_color, err);
+                    dialogs::error_label(ui, err);
                 }
                 ui.separator();
                 appearance_picker(ui, "macro-appearance", &mut form.icon, &mut form.color, "⚙");
@@ -10317,169 +10295,101 @@ impl App {
     /// Warns that a macro export is plain, unencrypted text (and may contain
     /// secrets the user typed into steps) before opening the save dialog.
     fn show_confirm_export_macros(&mut self, ctx: &egui::Context) {
-        let mut export = false;
-        let mut cancel = false;
-        egui::Modal::new(egui::Id::unique("confirm-export-macros")).show(ctx, |ui| {
-            ui.set_width(390.0);
-            ui.heading(
-                RichText::new(format!("{} Export macros", icons::WARNING))
-                    .color(Color32::from_rgb(220, 180, 80)),
-            );
-            ui.add_space(6.0);
-            ui.label(
-                "Macros are exported as plain, unencrypted TOML — every step's typed text is \
-                 saved as-is.",
-            );
-            ui.label(
-                RichText::new(
-                    "Make sure no macro contains passwords, tokens, or other sensitive \
-                     information before sharing the file.",
-                )
-                .strong(),
-            );
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if ui.button(format!("{}  Export…", icons::EXPORT)).clicked() {
-                    export = true;
-                }
-                if ui.button("Cancel").clicked() {
-                    cancel = true;
-                }
-            });
-        });
-        if export {
-            self.dialog = Dialog::None;
-            if let Some(path) = rfd::FileDialog::new()
+        let choice = dialogs::confirm(
+            ctx,
+            "export-macros",
+            390.0,
+            RichText::new(format!("{} Export macros", icons::WARNING)).color(Color32::from_rgb(220, 180, 80)),
+            |ui| {
+                ui.label(
+                    "Macros are exported as plain, unencrypted TOML — every step's typed text is \
+                     saved as-is.",
+                );
+                ui.label(
+                    RichText::new(
+                        "Make sure no macro contains passwords, tokens, or other sensitive \
+                         information before sharing the file.",
+                    )
+                    .strong(),
+                );
+            },
+            format!("{}  Export…", icons::EXPORT),
+        );
+        if choice == Choice::Open {
+            return;
+        }
+        self.dialog = Dialog::None;
+        if choice == Choice::Ok
+            && let Some(path) = rfd::FileDialog::new()
                 .set_title("Export macros")
                 .set_file_name("wazowski-macros.toml")
                 .add_filter("TOML", &["toml"])
                 .save_file()
-            {
-                match self.macros.export_to(&path) {
-                    Ok(()) => {
-                        self.dialog = Dialog::Notice {
-                            title: "Macros exported".into(),
-                            body: format!("Saved your macros to:\n{}", path.display()),
-                        };
-                    }
-                    Err(e) => self.error = Some(format!("Export failed: {e:#}")),
+        {
+            match self.macros.export_to(&path) {
+                Ok(()) => {
+                    self.dialog = Dialog::Notice {
+                        title: "Macros exported".into(),
+                        body: format!("Saved your macros to:\n{}", path.display()),
+                    };
                 }
+                Err(e) => self.error = Some(format!("Export failed: {e:#}")),
             }
-        }
-        if cancel {
-            self.dialog = Dialog::None;
         }
     }
 
     /// New macro folder (or subfolder) dialog.
     fn show_macro_folder(&mut self, ctx: &egui::Context) {
         let Dialog::MacroFolder { parent, name, error } = &mut self.dialog else { return };
-        let (parent, mut name, mut error) = (parent.clone(), name.clone(), error.clone());
-        let mut submit = false;
-        let mut cancel = false;
-        egui::Modal::new(egui::Id::unique("macro-new-folder")).show(ctx, |ui| {
-            ui.set_width(340.0);
-            if parent.is_empty() {
-                ui.heading("New folder");
-            } else {
-                ui.heading(format!("New subfolder in “{parent}”"));
-            }
-            ui.add_space(6.0);
-            ui.label("Folder name:");
-            let resp = ui.text_edit_singleline(&mut name);
-            autofocus(ui, &resp);
-            if let Some(e) = &error {
-                ui.add_space(4.0);
-                ui.colored_label(Color32::from_rgb(220, 120, 120), e);
-            }
-            submit |= entered(ui, &resp);
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("Create").clicked() {
-                    submit = true;
+        let title = if parent.is_empty() {
+            "New folder".to_owned()
+        } else {
+            format!("New subfolder in “{parent}”")
+        };
+        let choice = dialogs::name_prompt(
+            ctx, "macro-new-folder", title, "Folder name:", name, error.as_deref(), |_| {}, "Create",
+        );
+        match choice {
+            Choice::Open => return,
+            Choice::Cancel => {}
+            Choice::Ok => match dialogs::folder_name(name) {
+                Err(e) => {
+                    *error = Some(e);
+                    return;
                 }
-                if ui.button("Cancel").clicked() {
-                    cancel = true;
+                Ok(n) => {
+                    let full = dialogs::join_folder(parent, n);
+                    self.macros.add_folder(&full);
+                    self.save_macros();
                 }
-            });
-        });
-        if submit {
-            let n = name.trim();
-            if n.is_empty() {
-                error = Some("Name cannot be empty".into());
-            } else if n.contains('/') {
-                error = Some("Name can't contain “/”".into());
-            } else {
-                let full = if parent.is_empty() { n.to_owned() } else { format!("{parent}/{n}") };
-                self.macros.add_folder(&full);
-                self.save_macros();
-                self.dialog = Dialog::None;
-                return;
-            }
+            },
         }
-        if cancel {
-            self.dialog = Dialog::None;
-            return;
-        }
-        if let Dialog::MacroFolder { name: nm, error: er, .. } = &mut self.dialog {
-            *nm = name;
-            *er = error;
-        }
+        self.dialog = Dialog::None;
     }
 
     /// Rename a macro folder dialog.
     fn show_rename_macro_folder(&mut self, ctx: &egui::Context) {
         let Dialog::RenameMacroFolder { path, name, error } = &mut self.dialog else { return };
-        let (path, mut name, mut error) = (path.clone(), name.clone(), error.clone());
-        let mut submit = false;
-        let mut cancel = false;
-        egui::Modal::new(egui::Id::unique("macro-rename-folder")).show(ctx, |ui| {
-            ui.set_width(340.0);
-            ui.heading("Rename folder");
-            ui.add_space(6.0);
-            ui.label("Folder name:");
-            let resp = ui.text_edit_singleline(&mut name);
-            autofocus(ui, &resp);
-            if let Some(e) = &error {
-                ui.add_space(4.0);
-                ui.colored_label(Color32::from_rgb(220, 120, 120), e);
-            }
-            submit |= entered(ui, &resp);
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("Rename").clicked() {
-                    submit = true;
+        let choice = dialogs::name_prompt(
+            ctx, "macro-rename-folder", "Rename folder", "Folder name:", name, error.as_deref(), |_| {}, "Rename",
+        );
+        match choice {
+            Choice::Open => return,
+            Choice::Cancel => {}
+            Choice::Ok => match dialogs::folder_name(name) {
+                Err(e) => {
+                    *error = Some(e);
+                    return;
                 }
-                if ui.button("Cancel").clicked() {
-                    cancel = true;
+                Ok(n) => {
+                    let (parent, _) = dialogs::split_folder(path);
+                    let (path, new_full) = (path.clone(), dialogs::join_folder(parent, n));
+                    self.macros.rename_folder(&path, &new_full);
+                    self.save_macros();
                 }
-            });
-        });
-        if submit {
-            let n = name.trim();
-            if n.is_empty() {
-                error = Some("Name cannot be empty".into());
-            } else if n.contains('/') {
-                error = Some("Name can't contain “/”".into());
-            } else {
-                let new_full = match path.rsplit_once('/') {
-                    Some((p, _)) => format!("{p}/{n}"),
-                    None => n.to_owned(),
-                };
-                self.macros.rename_folder(&path, &new_full);
-                self.save_macros();
-                self.dialog = Dialog::None;
-                return;
-            }
+            },
         }
-        if cancel {
-            self.dialog = Dialog::None;
-            return;
-        }
-        if let Dialog::RenameMacroFolder { name: nm, error: er, .. } = &mut self.dialog {
-            *nm = name;
-            *er = error;
-        }
+        self.dialog = Dialog::None;
     }
 
     fn show_confirm_macro(&mut self, ctx: &egui::Context) {
@@ -10841,7 +10751,7 @@ impl App {
                     ui.colored_label(Color32::LIGHT_YELLOW, "No serial ports detected.");
                 }
                 if let Some(error) = &f.error {
-                    ui.colored_label(Color32::LIGHT_RED, error.as_str());
+                    dialogs::error_label(ui, error.as_str());
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -11610,38 +11520,32 @@ impl App {
     fn show_confirm_type_text(&mut self, ctx: &egui::Context) {
         let Dialog::ConfirmTypeText(text) = &self.dialog else { return };
         let text = text.clone();
-        let lines = text.lines().count();
-        let mut send = false;
-        let mut cancel = false;
-        egui::Modal::new(egui::Id::unique("confirm-type-text")).show(ctx, |ui| {
-            ui.set_width(420.0);
-            ui.heading("Type clipboard text?");
-            ui.label(format!(
-                "The clipboard has {lines} lines. Typing it will send {} Enter press{} to \
-                 the session, which may run commands.",
-                lines.saturating_sub(1).max(1),
-                if lines.saturating_sub(1).max(1) == 1 { "" } else { "es" },
-            ));
-            ui.add_space(4.0);
-            egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
-                ui.add(egui::Label::new(egui::RichText::new(&text).monospace()).wrap());
-            });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui.button("Type it").clicked() {
-                    send = true;
-                }
-                if ui.button("Cancel").clicked() {
-                    cancel = true;
-                }
-            });
-        });
-        if send {
-            if let Some(r) = self.active_remote_tab() {
-                r.type_text(&text);
-            }
-            self.dialog = Dialog::None;
-        } else if cancel {
+        let enters = text.lines().count().saturating_sub(1).max(1);
+        let choice = dialogs::confirm(
+            ctx,
+            "type-text",
+            420.0,
+            "Type clipboard text?",
+            |ui| {
+                ui.label(format!(
+                    "The clipboard has {} lines. Typing it will send {enters} Enter press{} to \
+                     the session, which may run commands.",
+                    text.lines().count(),
+                    if enters == 1 { "" } else { "es" },
+                ));
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+                    ui.add(egui::Label::new(egui::RichText::new(&text).monospace()).wrap());
+                });
+            },
+            "Type it",
+        );
+        if choice == Choice::Ok
+            && let Some(r) = self.active_remote_tab()
+        {
+            r.type_text(&text);
+        }
+        if choice != Choice::Open {
             self.dialog = Dialog::None;
         }
     }
@@ -11650,28 +11554,26 @@ impl App {
     fn show_confirm_delete_history(&mut self, ctx: &egui::Context) {
         let Dialog::ConfirmDeleteHistory { list, value } = &self.dialog else { return };
         let (list, value) = (*list, value.clone());
-        let mut delete = false;
-        let mut cancel = false;
-        egui::Modal::new(egui::Id::unique("confirm-delete-history")).show(ctx, |ui| {
-            ui.set_width(420.0);
-            ui.heading("Delete saved entry?");
-            ui.add(egui::Label::new(egui::RichText::new(&value).monospace()).wrap());
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                delete = ui.button("Delete").clicked();
-                cancel = ui.button("Cancel").clicked();
-            });
-        });
-        if delete {
+        let choice = dialogs::confirm(
+            ctx,
+            "delete-history",
+            420.0,
+            "Delete saved entry?",
+            |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(&value).monospace()).wrap());
+            },
+            "Delete",
+        );
+        if choice == Choice::Ok {
             let saved = match list {
                 HistoryList::JsonUrl => &mut self.settings.json_urls,
                 HistoryList::JqFilter => &mut self.settings.jq_filters,
                 HistoryList::ApiUrl => &mut self.settings.api_urls,
             };
             saved.retain(|v| v != &value);
-            let _ = self.settings.save();
-            self.dialog = Dialog::None;
-        } else if cancel {
+            self.save_settings_or_report();
+        }
+        if choice != Choice::Open {
             self.dialog = Dialog::None;
         }
     }
@@ -11687,29 +11589,28 @@ impl App {
     }
 
     fn show_confirm_import_vault(&mut self, ctx: &egui::Context) {
-        let mut import = false;
-        let mut cancel = false;
-        egui::Modal::new(egui::Id::unique("confirm-import")).show(ctx, |ui| {
-            ui.set_width(360.0);
-            ui.heading(RichText::new("⚠ Replace existing vault?").color(Color32::LIGHT_RED));
-            ui.label(
-                "Importing will overwrite your current vault file and its stored \
-                 credentials. Back up first if unsure.",
-            );
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                import |= ui.button("Replace and import").clicked();
-                cancel |= ui.button("Cancel").clicked();
-            });
-        });
-        if import
-            && let Dialog::ConfirmImportVault { src } = &self.dialog
-        {
-            let src = src.clone();
-            self.copy_imported_vault(&src);
-        }
-        if cancel {
-            self.dialog = Dialog::None;
+        let choice = dialogs::confirm(
+            ctx,
+            "import-vault",
+            360.0,
+            dialogs::danger_title("Replace existing vault?"),
+            |ui| {
+                ui.label(
+                    "Importing will overwrite your current vault file and its stored \
+                     credentials. Back up first if unsure.",
+                );
+            },
+            "Replace and import",
+        );
+        match choice {
+            Choice::Open => {}
+            Choice::Cancel => self.dialog = Dialog::None,
+            Choice::Ok => {
+                if let Dialog::ConfirmImportVault { src } = &self.dialog {
+                    let src = src.clone();
+                    self.copy_imported_vault(&src);
+                }
+            }
         }
     }
 
@@ -11733,31 +11634,24 @@ impl App {
     }
 
     fn show_confirm_delete_vault(&mut self, ctx: &egui::Context) {
-        let mut delete = false;
-        let mut cancel = false;
-        egui::Modal::new(egui::Id::unique("delete-vault")).show(ctx, |ui| {
-            ui.set_width(360.0);
-            ui.heading(RichText::new("⚠ Delete vault").color(Color32::LIGHT_RED));
-            ui.label(
-                "This permanently deletes the encrypted vault file and all stored \
-                 passwords and keys. Sessions that reference them will prompt for new \
-                 credentials. Back up first if unsure.",
-            );
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui.button("Delete vault").clicked() {
-                    delete = true;
-                }
-                if ui.button("Cancel").clicked() {
-                    cancel = true;
-                }
-            });
-        });
-        if delete {
-            self.delete_vault();
-        }
-        if cancel {
-            self.dialog = Dialog::None;
+        let choice = dialogs::confirm(
+            ctx,
+            "delete-vault",
+            360.0,
+            dialogs::danger_title("Delete vault"),
+            |ui| {
+                ui.label(
+                    "This permanently deletes the encrypted vault file and all stored \
+                     passwords and keys. Sessions that reference them will prompt for new \
+                     credentials. Back up first if unsure.",
+                );
+            },
+            "Delete vault",
+        );
+        match choice {
+            Choice::Open => {}
+            Choice::Cancel => self.dialog = Dialog::None,
+            Choice::Ok => self.delete_vault(),
         }
     }
 
@@ -11809,43 +11703,38 @@ impl App {
     }
 
     fn show_new_folder(&mut self, ctx: &egui::Context) {
-        let mut submit = false;
-        let mut cancel = false;
-        if let Dialog::NewFolder { parent, name, icon, color, description, .. } = &mut self.dialog {
-            let heading =
-                if parent.is_empty() { "New folder".to_owned() } else { format!("New folder in {parent}") };
-            egui::Modal::new(egui::Id::unique("new-folder")).show(ctx, |ui| {
-                ui.set_width(300.0);
-                ui.heading(heading);
-                let field = ui.add(egui::TextEdit::singleline(name).hint_text("Folder name"));
-                autofocus(ui, &field);
-                submit |= entered(ui, &field);
-                ui.add_space(6.0);
-                ui.add(
-                    egui::TextEdit::multiline(description)
-                        .desired_rows(2)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("Optional description (shown on hover; travels in the .folder)"),
-                );
-                ui.add_space(6.0);
-                appearance_picker(ui, "new-folder-appearance", icon, color, "📁");
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    submit |= ui.button("Create").clicked();
-                    cancel |= ui.button("Cancel").clicked();
-                });
-            });
-        }
-        if submit
-            && let Dialog::NewFolder { target, parent, name, icon, color, description } = &self.dialog
-        {
-            let name = name.trim().trim_matches('/');
-            // Nest under the parent folder when creating a subfolder.
-            let full = if parent.is_empty() { name.to_owned() } else { format!("{parent}/{name}") };
-            let target = target.clone();
-            let style = FolderStyle { icon: icon.clone(), color: *color };
-            let description = description.trim().to_owned();
-            if !name.is_empty() {
+        let Dialog::NewFolder { parent, name, icon, color, description, error, .. } = &mut self.dialog
+        else {
+            return;
+        };
+        let title = if parent.is_empty() { "New folder".to_owned() } else { format!("New folder in {parent}") };
+        let choice = dialogs::name_prompt(
+            ctx,
+            "new-folder",
+            title,
+            "Folder name:",
+            name,
+            error.as_deref(),
+            |ui| folder_extras(ui, "new-folder-appearance", icon, color, description),
+            "Create",
+        );
+        match choice {
+            Choice::Open => return,
+            Choice::Cancel => {}
+            Choice::Ok => {
+                let full = match dialogs::folder_name(name) {
+                    Ok(n) => dialogs::join_folder(parent, n),
+                    Err(e) => {
+                        *error = Some(e);
+                        return;
+                    }
+                };
+                let Dialog::NewFolder { target, icon, color, description, .. } = &self.dialog else {
+                    return;
+                };
+                let target = target.clone();
+                let style = FolderStyle { icon: icon.clone(), color: *color };
+                let description = description.trim().to_owned();
                 if let Err(e) = self.store_add_folder(&target, &full) {
                     self.error = Some(format!("{e:#}"));
                 } else {
@@ -11857,68 +11746,62 @@ impl App {
                     }
                 }
             }
-            self.dialog = Dialog::None;
         }
-        if cancel {
-            self.dialog = Dialog::None;
-        }
+        self.dialog = Dialog::None;
     }
 
     /// Dialog to edit a folder: rename it and/or change its icon and color.
     fn show_edit_folder(&mut self, ctx: &egui::Context) {
-        let mut save = false;
-        let mut cancel = false;
-        if let Dialog::EditFolder { name, icon, color, description, .. } = &mut self.dialog {
-            egui::Modal::new(egui::Id::unique("edit-folder")).show(ctx, |ui| {
-                ui.set_width(340.0);
-                ui.heading("Edit folder");
-                ui.horizontal(|ui| {
-                    ui.label("Name:");
-                    let field = ui.add(egui::TextEdit::singleline(name));
-                    autofocus(ui, &field);
-                    save |= entered(ui, &field);
-                });
-                ui.add_space(6.0);
-                ui.add(
-                    egui::TextEdit::multiline(description)
-                        .desired_rows(2)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("Optional description (shown on hover; travels in the .folder)"),
-                );
-                ui.add_space(6.0);
-                appearance_picker(ui, "folder-appearance", icon, color, "📁");
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    save |= ui.button("Save").clicked();
-                    cancel |= ui.button("Cancel").clicked();
-                });
-            });
-        }
-        if save
-            && let Dialog::EditFolder { target, old, name, icon, color, description } = &self.dialog
-        {
-            let (target, old, name) = (target.clone(), old.clone(), name.clone());
-            let style = FolderStyle { icon: icon.clone(), color: *color };
-            let description = description.trim().to_owned();
-            // Rename first (if changed); apply the style/description to the final path.
-            if name != old
-                && let Err(e) = self.store_rename_folder(&target, &old, &name)
-            {
-                self.error = Some(format!("{e:#}"));
-                self.dialog = Dialog::None;
-                return;
+        let Dialog::EditFolder { name, icon, color, description, error, .. } = &mut self.dialog else {
+            return;
+        };
+        let choice = dialogs::name_prompt(
+            ctx,
+            "edit-folder",
+            "Edit folder",
+            "Name:",
+            name,
+            error.as_deref(),
+            |ui| folder_extras(ui, "folder-appearance", icon, color, description),
+            "Save",
+        );
+        match choice {
+            Choice::Open => return,
+            Choice::Cancel => {}
+            Choice::Ok => {
+                let Dialog::EditFolder { target, old, name, icon, color, description, error } =
+                    &mut self.dialog
+                else {
+                    return;
+                };
+                // Renaming keeps the folder where it is; moving is drag/Move.
+                let new = match dialogs::folder_name(name) {
+                    Ok(n) => dialogs::join_folder(dialogs::split_folder(old).0, n),
+                    Err(e) => {
+                        *error = Some(e);
+                        return;
+                    }
+                };
+                let (target, old) = (target.clone(), old.clone());
+                let style = FolderStyle { icon: icon.clone(), color: *color };
+                let description = description.trim().to_owned();
+                // Rename first (if changed); apply the style/description to the final path.
+                if new != old
+                    && let Err(e) = self.store_rename_folder(&target, &old, &new)
+                {
+                    self.error = Some(format!("{e:#}"));
+                    self.dialog = Dialog::None;
+                    return;
+                }
+                if let Err(e) = self.store_set_folder_style(&target, &new, style) {
+                    self.error = Some(format!("{e:#}"));
+                }
+                if let Err(e) = self.store_set_folder_description(&target, &new, &description) {
+                    self.error = Some(format!("{e:#}"));
+                }
             }
-            if let Err(e) = self.store_set_folder_style(&target, &name, style) {
-                self.error = Some(format!("{e:#}"));
-            }
-            if let Err(e) = self.store_set_folder_description(&target, &name, &description) {
-                self.error = Some(format!("{e:#}"));
-            }
-            self.dialog = Dialog::None;
         }
-        if cancel {
-            self.dialog = Dialog::None;
-        }
+        self.dialog = Dialog::None;
     }
 
     /// First-use prompt to create a session's referenced-but-missing credential.
@@ -12106,7 +11989,7 @@ impl App {
                 ui.checkbox(remember, "Remember on this device")
                     .on_hover_text("Stores the key in your OS keyring so it unlocks automatically.");
                 if let Some(error) = error {
-                    ui.colored_label(Color32::LIGHT_RED, error.as_str());
+                    dialogs::error_label(ui, error.as_str());
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -12139,7 +12022,7 @@ impl App {
                 autofocus(ui, &field);
                 submit |= entered(ui, &field);
                 if let Some(error) = error {
-                    ui.colored_label(Color32::LIGHT_RED, error.as_str());
+                    dialogs::error_label(ui, error.as_str());
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -12243,7 +12126,7 @@ impl App {
                         ui.checkbox(remember, "Remember for this session")
                             .on_hover_text("Don't ask for the master password again until Wazowski is closed");
                         if let Some(error) = error {
-                            ui.colored_label(Color32::LIGHT_RED, error.as_str());
+                            dialogs::error_label(ui, error.as_str());
                         }
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
@@ -12283,7 +12166,7 @@ impl App {
                             },
                         );
                         if let Some(error) = error {
-                            ui.colored_label(Color32::LIGHT_RED, error.as_str());
+                            dialogs::error_label(ui, error.as_str());
                         }
                         ui.add_space(6.0);
                         if ui.button("Cancel").clicked() {
@@ -12505,7 +12388,7 @@ impl App {
                 ui.checkbox(remember, "Remember on this device")
                     .on_hover_text("Stores the key in your OS keyring so it unlocks automatically.");
                 if let Some(error) = error {
-                    ui.colored_label(Color32::LIGHT_RED, error.as_str());
+                    dialogs::error_label(ui, error.as_str());
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -12875,7 +12758,7 @@ impl App {
                     );
                 }
                 if let Some(error) = &form.error {
-                    ui.colored_label(Color32::LIGHT_RED, error.as_str());
+                    dialogs::error_label(ui, error.as_str());
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -13139,7 +13022,7 @@ impl App {
                     }
                 }
                 if let Some(error) = &form.error {
-                    ui.colored_label(Color32::LIGHT_RED, error.as_str());
+                    dialogs::error_label(ui, error.as_str());
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -13398,7 +13281,7 @@ impl App {
                 }
 
                 if let Some(error) = &state.error {
-                    ui.colored_label(Color32::LIGHT_RED, error.as_str());
+                    dialogs::error_label(ui, error.as_str());
                 }
             });
         }
@@ -13818,7 +13701,7 @@ impl eframe::App for App {
         if let Some(error) = self.error.clone() {
             egui::Panel::bottom("error").show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
+                    dialogs::error_label(ui, &error);
                     if ui.small_button("Dismiss").clicked() {
                         self.error = None;
                     }
@@ -15213,7 +15096,7 @@ fn connecting_view(ui: &mut egui::Ui, c: &Connecting, tab_id: u64) -> Option<Con
     ui.label(RichText::new(&c.status).weak());
     if let Some(error) = &c.error {
         ui.add_space(4.0);
-        ui.colored_label(ui.visuals().error_fg_color, error);
+        dialogs::error_label(ui, error);
     }
     // An unknown/changed host key prompts inline, right in this tab, so other
     // tabs stay usable and several prompts can be open at once.
@@ -15286,21 +15169,6 @@ fn host_key_prompt_ui(
     });
 }
 
-/// Requests focus for a field only when nothing else is focused, so auto-focus
-/// works on first open without stealing focus every frame (which would break
-/// Enter-to-submit, since the field would never register as losing focus).
-fn autofocus(ui: &egui::Ui, resp: &egui::Response) {
-    // Don't re-grab on the frame the field surrendered focus (Enter): doing so
-    // would clear `lost_focus`, which is how we detect the Enter submit.
-    if !resp.lost_focus() && ui.memory(|m| m.focused().is_none()) {
-        resp.request_focus();
-    }
-}
-
-/// True if Enter was pressed to submit this single-line field.
-fn entered(ui: &egui::Ui, resp: &egui::Response) -> bool {
-    resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
-}
 
 /// A menu button that shows its keyboard shortcut; returns whether it was clicked.
 /// Keys not allowed as a shortcut's main key. egui reports Ctrl/Alt/Shift via

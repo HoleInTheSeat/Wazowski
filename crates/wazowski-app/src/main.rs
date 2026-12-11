@@ -4,6 +4,7 @@ mod app;
 mod backup;
 mod conn_log;
 mod connect;
+mod dialogs;
 mod git;
 mod highlights;
 mod icons;

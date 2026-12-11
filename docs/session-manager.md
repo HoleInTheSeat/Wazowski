@@ -42,6 +42,8 @@ reconnecting** to jump to the existing tab instead.
 - Create folders from the pane's or a folder's right-click menu, or by typing a
   `/`-path into a session's **Folder** field.
 - A folder has its own **Edit** dialog to rename it and set its icon/color.
+  Renaming keeps the folder where it is; to move it, drag it or use **Move to**.
+  Folder names can't contain `/` (that's the path separator).
 
 ## Quick connect
 

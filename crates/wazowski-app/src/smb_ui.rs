@@ -200,7 +200,7 @@ impl SmbBrowser {
             });
         }
         if let Some(e) = &self.error {
-            ui.colored_label(ui.visuals().error_fg_color, e);
+            crate::dialogs::error_label(ui, e);
         }
         ui.separator();
 
