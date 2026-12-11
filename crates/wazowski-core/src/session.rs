@@ -437,18 +437,12 @@ impl SessionStore {
     /// All folder paths including implied ancestors, so e.g. a session in
     /// `a/b/c` yields `a`, `a/b`, and `a/b/c`. Sorted, so parents precede children.
     pub fn all_folder_paths(&self) -> Vec<String> {
-        let mut set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        for f in self.folders() {
-            let mut acc = String::new();
-            for seg in f.split('/') {
-                if !acc.is_empty() {
-                    acc.push('/');
-                }
-                acc.push_str(seg);
-                set.insert(acc.clone());
-            }
-        }
-        set.into_iter().collect()
+        crate::folders::with_ancestors(self.folder_paths())
+    }
+
+    /// Explicit folders plus every session's folder (may repeat; may be empty).
+    fn folder_paths(&self) -> impl Iterator<Item = &str> {
+        self.folders.iter().map(String::as_str).chain(self.sessions.iter().map(|s| s.folder.as_str()))
     }
 
     /// Drops any inline username carried by a session (e.g. loaded from an older
@@ -558,34 +552,26 @@ impl SessionStore {
     /// All non-root folder names, sorted and de-duplicated: explicit folders plus
     /// any implied by a session's folder.
     pub fn folders(&self) -> Vec<String> {
-        let mut set: std::collections::BTreeSet<String> = self.folders.iter().cloned().collect();
-        for session in &self.sessions {
-            if !session.folder.is_empty() {
-                set.insert(session.folder.clone());
-            }
-        }
-        set.into_iter().collect()
+        crate::folders::distinct(self.folder_paths())
     }
 
     /// Creates an empty folder (no-op if it already exists). Returns whether it was new.
     pub fn add_folder(&mut self, name: &str) -> Result<bool> {
-        let name = name.trim();
-        if name.is_empty() || self.folders.iter().any(|f| f == name) {
+        if !crate::folders::add(&mut self.folders, name) {
             return Ok(false);
         }
-        self.folders.push(name.to_owned());
         self.save()?;
         Ok(true)
     }
 
     /// Removes a folder and all its subfolders, moving affected sessions to root.
     pub fn remove_folder(&mut self, name: &str) -> Result<()> {
-        let prefix = format!("{name}/");
-        self.folders.retain(|f| f != name && !f.starts_with(&prefix));
-        self.folder_styles.retain(|f, _| f != name && !f.starts_with(&prefix));
-        self.folder_meta.retain(|f, _| f != name && !f.starts_with(&prefix));
+        use crate::folders::is_within;
+        crate::folders::remove(&mut self.folders, name);
+        self.folder_styles.retain(|f, _| !is_within(f, name));
+        self.folder_meta.retain(|f, _| !is_within(f, name));
         for session in &mut self.sessions {
-            if session.folder == name || session.folder.starts_with(&prefix) {
+            if is_within(&session.folder, name) {
                 session.folder.clear();
             }
         }
@@ -594,26 +580,10 @@ impl SessionStore {
 
     /// Renames a folder (and re-paths its subfolders and the sessions within).
     pub fn rename_folder(&mut self, old: &str, new: &str) -> Result<()> {
-        let new = new.trim();
-        if new.is_empty() || new == old {
+        let Some(new) = crate::folders::rename(&mut self.folders, old, new) else {
             return Ok(());
-        }
-        let prefix = format!("{old}/");
-        let repath = |f: &str| -> Option<String> {
-            if f == old {
-                Some(new.to_owned())
-            } else {
-                f.strip_prefix(&prefix).map(|rest| format!("{new}/{rest}"))
-            }
         };
-        for folder in &mut self.folders {
-            if let Some(updated) = repath(folder) {
-                *folder = updated;
-            }
-        }
-        if !self.folders.iter().any(|f| f == new) {
-            self.folders.push(new.to_owned());
-        }
+        let repath = |f: &str| crate::folders::repath(f, old, new);
         for session in &mut self.sessions {
             if let Some(updated) = repath(&session.folder) {
                 session.folder = updated;

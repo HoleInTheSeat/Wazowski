@@ -31,6 +31,7 @@ use crate::keybinds::{Action, Keymap, format_shortcut, parse_shortcut};
 use crate::macros::{Macro, MacroStore, Step, chord_to_bytes};
 use crate::dialogs::{self, Choice, autofocus, entered};
 use crate::jobs;
+use wazowski_core::folders;
 use crate::network::{self, HostHit, LocalPort, PortHit, ScanHandle};
 use crate::panes::{Home, PaneAction, Panes, SplitDir, SwapTarget};
 use crate::remote_view::{RemoteKind, RemoteTab};
@@ -5952,14 +5953,14 @@ impl App {
             }
         }
         for (ri, row) in rows.iter().enumerate() {
-            root.at(&row.folder).rows.push(ri);
+            root.at(&row.folder).items.push(ri);
         }
 
         let w = pane_scroll(ui, |ui| {
             if empty_store && folders.is_empty() {
                 ui.label(RichText::new("No macros yet. Click + to add one.").weak());
             }
-            for &ri in &root.rows {
+            for &ri in &root.items {
                 macro_row_ui(ui, &rows[ri], &mut act);
             }
             for (seg, child) in root.sorted_children() {
@@ -6690,11 +6691,11 @@ impl App {
             if !filter.is_empty() && !session.name.to_lowercase().contains(&filter) {
                 continue;
             }
-            root.at(&session.folder).sessions.push(session);
+            root.at(&session.folder).items.push(session);
         }
         let mut out = Vec::new();
         fn walk(node: &FolderNode, out: &mut Vec<String>) {
-            for s in &node.sessions {
+            for s in &node.items {
                 out.push(s.id.clone());
             }
             for child in node.children.values() {
@@ -6795,12 +6796,12 @@ impl App {
             if !filter.is_empty() && !session.name.to_lowercase().contains(&filter) {
                 continue;
             }
-            root.at(&session.folder).sessions.push(session);
+            root.at(&session.folder).items.push(session);
         }
-        root.sort_sessions();
+        sort_sessions(&mut root);
 
         let mut out = Vec::new();
-        for s in &root.sessions {
+        for s in &root.items {
             out.push(NavItem::Session(s.id.clone()));
         }
         self.nav_walk(ctx, store, "", &root, &filter, &mut out);
@@ -6817,18 +6818,18 @@ impl App {
         out: &mut Vec<NavItem>,
     ) {
         for (segment, child) in node.sorted_children() {
-            if !filter.is_empty() && !child.has_sessions() {
+            if !filter.is_empty() && !child.has_items() {
                 continue;
             }
             let full =
                 if prefix.is_empty() { segment.clone() } else { format!("{prefix}/{segment}") };
             out.push(NavItem::Folder(full.clone()));
-            let has_content = !child.sessions.is_empty() || !child.children.is_empty();
+            let has_content = !child.is_empty();
             // Filtering forces folders open; otherwise honour the stored state.
             let open =
                 has_content && (!filter.is_empty() || self.folder_is_open(ctx, store, &full));
             if open {
-                for s in &child.sessions {
+                for s in &child.items {
                     out.push(NavItem::Session(s.id.clone()));
                 }
                 self.nav_walk(ctx, store, &full, child, filter, out);
@@ -7030,26 +7031,16 @@ impl App {
         parent: &str,
         copy: bool,
     ) -> anyhow::Result<()> {
-        let base = folder.rsplit('/').next().unwrap_or(folder);
-        let new_base = if parent.is_empty() { base.to_owned() } else { format!("{parent}/{base}") };
+        let new_base = dialogs::join_folder(parent, dialogs::split_folder(folder).1);
         if new_base == folder && from == to {
             return Ok(()); // no-op
         }
         // Can't move a folder into itself or its own subtree (same store).
-        if !copy && from == to && (new_base == folder || new_base.starts_with(&format!("{folder}/")))
-        {
+        if !copy && from == to && folders::is_within(&new_base, folder) {
             anyhow::bail!("can't move a folder into itself");
         }
-        let prefix = format!("{folder}/");
-        let repath = |f: &str| -> String {
-            if f == folder {
-                new_base.clone()
-            } else if let Some(rest) = f.strip_prefix(&prefix) {
-                format!("{new_base}/{rest}")
-            } else {
-                f.to_owned()
-            }
-        };
+        let repath =
+            |f: &str| -> String { folders::repath(f, folder, &new_base).unwrap_or_else(|| f.to_owned()) };
 
         // Same-store move is just a re-path (handles subtree + collisions).
         if !copy && from == to {
@@ -7059,11 +7050,11 @@ impl App {
         // Snapshot the subtree from the source.
         let src = self.store_ref(from).ok_or_else(|| anyhow::anyhow!("source is gone"))?;
         let folders: Vec<String> =
-            src.folders().into_iter().filter(|f| f == folder || f.starts_with(&prefix)).collect();
+            src.folders().into_iter().filter(|f| folders::is_within(f, folder)).collect();
         let sessions: Vec<Session> = src
             .all()
             .iter()
-            .filter(|s| s.folder == folder || s.folder.starts_with(&prefix))
+            .filter(|s| folders::is_within(&s.folder, folder))
             .cloned()
             .collect();
 
@@ -13915,20 +13906,22 @@ enum TreeAction {
     BulkStyleFolders(StoreId, Vec<String>),
 }
 
-/// Renders one store's folders and sessions, emitting a [`TreeAction`] on
-/// interaction. `editable` is false for an offline shared source (view only).
-/// A node in the folder tree built from folder paths and session locations.
-#[derive(Default)]
-struct FolderNode<'a> {
-    children: BTreeMap<String, FolderNode<'a>>,
-    /// Each session directly in this folder — borrowed from the store, so the
-    /// tree rebuild each frame does no per-session string clones.
-    sessions: Vec<&'a Session>,
+/// A node in a folder tree (sessions, macros) built from `/`-separated folder
+/// paths: its subfolders by name, and the items directly inside it.
+struct TreeNode<T> {
+    children: BTreeMap<String, TreeNode<T>>,
+    items: Vec<T>,
 }
 
-impl<'a> FolderNode<'a> {
+impl<T> Default for TreeNode<T> {
+    fn default() -> Self {
+        Self { children: BTreeMap::new(), items: Vec::new() }
+    }
+}
+
+impl<T> TreeNode<T> {
     /// Descends to (creating as needed) the node for a `/`-separated path.
-    fn at(&mut self, path: &str) -> &mut FolderNode<'a> {
+    fn at(&mut self, path: &str) -> &mut TreeNode<T> {
         let mut node = self;
         if !path.is_empty() {
             for segment in path.split('/') {
@@ -13938,27 +13931,84 @@ impl<'a> FolderNode<'a> {
         node
     }
 
-    /// Whether this node or any descendant holds at least one session.
-    fn has_sessions(&self) -> bool {
-        !self.sessions.is_empty() || self.children.values().any(FolderNode::has_sessions)
+    /// Nothing inside: no items and no subfolders (drawn without a triangle).
+    fn is_empty(&self) -> bool {
+        self.items.is_empty() && self.children.is_empty()
     }
 
-    /// Sorts this node's sessions (and, recursively, its descendants') by display
-    /// name, case-insensitively, so the tree is always in alphanumeric order.
-    fn sort_sessions(&mut self) {
-        // Cached key: lowercase each name once, not twice per comparison.
-        self.sessions.sort_by_cached_key(|s| (s.name.to_lowercase(), s.name.clone()));
+    /// Whether this node or any descendant holds at least one item.
+    fn has_items(&self) -> bool {
+        !self.items.is_empty() || self.children.values().any(TreeNode::has_items)
+    }
+
+    /// Sorts the items here and in every descendant by `key`.
+    fn sort_items_by_key<K: Ord>(&mut self, key: &impl Fn(&T) -> K) {
+        self.items.sort_by_cached_key(key);
         for child in self.children.values_mut() {
-            child.sort_sessions();
+            child.sort_items_by_key(key);
         }
     }
 
-    /// Child folders in case-insensitive alphanumeric order of their segment name.
-    fn sorted_children(&self) -> Vec<(&String, &FolderNode<'a>)> {
+    /// Child folders in case-insensitive alphanumeric order of their name.
+    fn sorted_children(&self) -> Vec<(&String, &TreeNode<T>)> {
         let mut children: Vec<_> = self.children.iter().collect();
         children.sort_by_cached_key(|(name, _)| (name.to_lowercase(), (*name).clone()));
         children
     }
+}
+
+/// A folder's header row in a tree (sessions, macros), with its contents below.
+///
+/// A folder with nothing inside is drawn as a plain row with no collapse
+/// triangle (a visual cue that it's empty), indented to line up with its
+/// collapsible siblings. Otherwise it's a collapsible header — closed by default,
+/// forced open while `force_open` (filtering), and toggled by double-clicking the
+/// label as well as the triangle. Returns `(header row, label)` responses: the row
+/// is the drop target, the label hosts clicks and the context menu.
+fn folder_header(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    empty: bool,
+    force_open: bool,
+    label: impl FnOnce(&mut egui::Ui) -> egui::Response,
+    body: impl FnOnce(&mut egui::Ui),
+) -> (egui::Response, egui::Response) {
+    use egui::containers::collapsing_header::CollapsingState;
+    if empty {
+        let resp = ui
+            .horizontal(|ui| {
+                // Reserve the triangle's slot so the label aligns with siblings.
+                let indent = ui.spacing().indent;
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.add_space(indent);
+                label(ui)
+            })
+            .inner;
+        return (resp.clone(), resp);
+    }
+    let mut state = CollapsingState::load_with_default_open(ui.ctx(), id, false);
+    if force_open {
+        state.set_open(true);
+    }
+    let (_toggle, header, _body) = state.show_header(ui, label).body(body);
+    // Double-clicking the name expands/collapses it (not just the triangle).
+    if header.inner.double_clicked() {
+        let mut st = CollapsingState::load_with_default_open(ui.ctx(), id, false);
+        let open = st.is_open();
+        st.set_open(!open);
+        st.store(ui.ctx());
+        ui.ctx().request_repaint();
+    }
+    (header.response, header.inner)
+}
+
+/// The session tree: each node borrows its sessions from the store, so the
+/// per-frame rebuild does no per-session clones.
+type FolderNode<'a> = TreeNode<&'a Session>;
+
+/// Sorts sessions by display name, case-insensitively (stable on ties).
+fn sort_sessions(root: &mut FolderNode<'_>) {
+    root.sort_items_by_key(&|s: &&Session| (s.name.to_lowercase(), s.name.clone()));
 }
 
 /// A move/copy destination: a store and its folders.
@@ -14003,17 +14053,17 @@ fn render_store(
         if !filter.is_empty() && !session.name.to_lowercase().contains(filter) {
             continue;
         }
-        root.at(&session.folder).sessions.push(session);
+        root.at(&session.folder).items.push(session);
     }
     // Sessions first, then subfolders — each in alphanumeric (display-name) order.
-    root.sort_sessions();
+    sort_sessions(&mut root);
 
     // Root-level sessions, then each top-level folder recursively.
-    for &session in &root.sessions {
+    for &session in &root.items {
         session_row(ui, store, session, destinations, editable, action, sel, scroll_to, open);
     }
     for (segment, node) in root.sorted_children() {
-        if !filter.is_empty() && !node.has_sessions() {
+        if !filter.is_empty() && !node.has_items() {
             continue;
         }
         render_folder(
@@ -14042,7 +14092,6 @@ fn render_folder<'a>(
     scroll_to: bool,
     open: &HashMap<String, (usize, usize)>,
 ) {
-    use egui::containers::collapsing_header::CollapsingState;
 
     let selected = folder_sel.is_some_and(|s| s.contains(full));
     let selected_folders = || -> Vec<String> {
@@ -14066,78 +14115,33 @@ fn render_folder<'a>(
     // An empty folder (no sessions and no subfolders) has nothing to expand, so
     // it's drawn as a plain row with no collapse triangle — a visual cue that it
     // is empty. It stays a drop target and context-menu host.
-    let (header_row, header_label) = if node.sessions.is_empty() && node.children.is_empty() {
-        let resp = ui
-            .horizontal(|ui| {
-                // Align the label with collapsible siblings (reserve the triangle's slot).
-                let indent = ui.spacing().indent;
-                ui.spacing_mut().item_spacing.x = 0.0;
-                ui.add_space(indent);
-                egui::Frame::NONE
-                    .fill(fill)
-                    .show(ui, |ui| {
-                        drag_label(
-                            ui,
-                            text,
-                            DragPayload::Folder { store: store.clone(), path: full.to_owned() },
-                        )
-                    })
-                    .inner
-            })
-            .inner;
-        (resp.clone(), resp)
-    } else {
-        let id = egui::Id::unique((store_salt(store), "folder", full));
-        // Folders start collapsed so large session trees stay readable.
-        let mut state = CollapsingState::load_with_default_open(ui.ctx(), id, false);
+    let id = egui::Id::unique((store_salt(store), "folder", full));
+    let payload = DragPayload::Folder { store: store.clone(), path: full.to_owned() };
+    let (header_row, header_label) = folder_header(
+        ui,
+        id,
+        node.is_empty(),
         // While filtering, force folders open so matches are visible.
-        if !filter.is_empty() {
-            state.set_open(true);
-        }
-        // Header: a draggable folder label next to the collapse triangle.
-        let (_toggle, header_inner, _body) = state
-            .show_header(ui, |ui| {
-                egui::Frame::NONE
-                    .fill(fill)
-                    .show(ui, |ui| {
-                        drag_label(
-                            ui,
-                            text,
-                            DragPayload::Folder { store: store.clone(), path: full.to_owned() },
-                        )
-                    })
-                    .inner
-            })
-            .body(|ui| {
-                for &session in &node.sessions {
-                    session_row(ui, store, session, destinations, editable, action, sel, scroll_to, open);
+        !filter.is_empty(),
+        |ui| {
+            egui::Frame::NONE.fill(fill).show(ui, |ui| drag_label(ui, text, payload)).inner
+        },
+        |ui| {
+            for &session in &node.items {
+                session_row(ui, store, session, destinations, editable, action, sel, scroll_to, open);
+            }
+            for (child_segment, child) in node.sorted_children() {
+                if !filter.is_empty() && !child.has_items() {
+                    continue;
                 }
-                for (child_segment, child) in node.sorted_children() {
-                    if !filter.is_empty() && !child.has_sessions() {
-                        continue;
-                    }
-                    let child_full = format!("{full}/{child_segment}");
-                    render_folder(
-                        ui, store, data, child_segment, &child_full, child, destinations,
-                        editable, action, filter, sel, folder_sel, scroll_to, open,
-                    );
-                }
-            });
-
-        // Double-clicking the folder name expands/collapses it (not just the
-        // little triangle). Reload the stored state, flip it, and save.
-        if header_inner.inner.double_clicked() {
-            let mut st = CollapsingState::load_with_default_open(ui.ctx(), id, false);
-            let open = st.is_open();
-            st.set_open(!open);
-            st.store(ui.ctx());
-            ui.ctx().request_repaint();
-        }
-
-        // The header row is a drop target; the menu goes on the label (the hit
-        // widget), not the whole row, so a right-click on the name opens it.
-        (header_inner.response, header_inner.inner)
-    };
+                let child_full = format!("{full}/{child_segment}");
+                render_folder(
+                    ui, store, data, child_segment, &child_full, child, destinations,
+                    editable, action, filter, sel, folder_sel, scroll_to, open,
+                );
+            }
+        },
+    );
     // Scroll the keyboard-selected folder into view after arrow navigation.
     if selected && scroll_to {
         header_row.scroll_to_me(Some(egui::Align::Center));
@@ -14288,30 +14292,8 @@ struct MacroRow {
     folder: String,
 }
 
-/// A folder in the macro tree, holding indices into the row snapshot.
-#[derive(Default)]
-struct MacroNode {
-    children: BTreeMap<String, MacroNode>,
-    rows: Vec<usize>,
-}
-
-impl MacroNode {
-    fn at(&mut self, path: &str) -> &mut MacroNode {
-        let mut node = self;
-        if !path.is_empty() {
-            for seg in path.split('/') {
-                node = node.children.entry(seg.to_owned()).or_default();
-            }
-        }
-        node
-    }
-
-    fn sorted_children(&self) -> Vec<(&String, &MacroNode)> {
-        let mut c: Vec<_> = self.children.iter().collect();
-        c.sort_by_cached_key(|(name, _)| (name.to_lowercase(), (*name).clone()));
-        c
-    }
-}
+/// The macro tree, holding indices into the row snapshot.
+type MacroNode = TreeNode<usize>;
 
 /// Renders one macro row: a draggable, selectable label with run/edit/… menu.
 fn macro_row_ui(ui: &mut egui::Ui, row: &MacroRow, act: &mut Option<MacroAct>) {
@@ -14370,45 +14352,24 @@ fn render_macro_folder(
     filter: &str,
     act: &mut Option<MacroAct>,
 ) {
-    use egui::containers::collapsing_header::CollapsingState;
     let text = RichText::new(format!("{} {segment}", icons::FOLDER));
-    let empty = node.rows.is_empty() && node.children.is_empty();
-    let header = if empty {
-        ui.horizontal(|ui| {
-            let indent = ui.spacing().indent;
-            ui.add_space(indent);
-            ui.add(egui::Button::new(text).frame(false).sense(egui::Sense::click()))
-        })
-        .inner
-    } else {
-        let id = egui::Id::unique(("macro-folder", full));
-        let mut state = CollapsingState::load_with_default_open(ui.ctx(), id, false);
-        if !filter.is_empty() {
-            state.set_open(true);
-        }
-        let (_toggle, header_inner, _body) = state
-            .show_header(ui, |ui| {
-                ui.add(egui::Button::new(text).frame(false).sense(egui::Sense::click()))
-            })
-            .body(|ui| {
-                for &ri in &node.rows {
-                    macro_row_ui(ui, &rows[ri], act);
-                }
-                for (seg, child) in node.sorted_children() {
-                    let child_full = format!("{full}/{seg}");
-                    render_macro_folder(ui, seg, &child_full, child, rows, filter, act);
-                }
-            });
-        let hr = header_inner.inner;
-        if hr.double_clicked() {
-            let mut st = CollapsingState::load_with_default_open(ui.ctx(), id, false);
-            let open = st.is_open();
-            st.set_open(!open);
-            st.store(ui.ctx());
-            ui.ctx().request_repaint();
-        }
-        hr
-    };
+    let id = egui::Id::unique(("macro-folder", full));
+    let (_, header) = folder_header(
+        ui,
+        id,
+        node.is_empty(),
+        !filter.is_empty(),
+        |ui| ui.add(egui::Button::new(text).frame(false).sense(egui::Sense::click())),
+        |ui| {
+            for &ri in &node.items {
+                macro_row_ui(ui, &rows[ri], act);
+            }
+            for (seg, child) in node.sorted_children() {
+                let child_full = format!("{full}/{seg}");
+                render_macro_folder(ui, seg, &child_full, child, rows, filter, act);
+            }
+        },
+    );
     // Dropping a macro onto the folder moves it here.
     if let Some(payload) = header.dnd_release_payload::<MacroDrag>() {
         *act = Some(MacroAct::MoveTo(payload.0, full.to_owned()));
@@ -14439,7 +14400,7 @@ fn render_macro_folder(
 fn top_level_folders(folders: &[String]) -> Vec<String> {
     folders
         .iter()
-        .filter(|f| !folders.iter().any(|o| *f != o && f.starts_with(&format!("{o}/"))))
+        .filter(|f| !folders.iter().any(|o| *f != o && wazowski_core::folders::is_within(f, o)))
         .cloned()
         .collect()
 }
@@ -14472,10 +14433,9 @@ fn is_noop_drop(payload: &DragPayload, to: &StoreId, folder: &str) -> bool {
             if store != to {
                 return false;
             }
-            let base = path.rsplit('/').next().unwrap_or(path);
-            let new = if folder.is_empty() { base.to_owned() } else { format!("{folder}/{base}") };
+            let new = dialogs::join_folder(folder, dialogs::split_folder(path).1);
             // Same spot, into itself, or into its own subtree.
-            new == *path || folder == path || folder.starts_with(&format!("{path}/"))
+            new == *path || wazowski_core::folders::is_within(folder, path)
         }
     }
 }

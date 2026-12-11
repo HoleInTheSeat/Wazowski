@@ -11,6 +11,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use wazowski_core::folders;
 
 fn default_timeout() -> u64 {
     10_000
@@ -144,45 +145,21 @@ impl MacroStore {
     /// All non-root folder paths, sorted and de-duplicated: explicit folders plus
     /// any implied by a macro's folder and all of their ancestors.
     pub fn folders(&self) -> Vec<String> {
-        let mut set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        let mut add_with_ancestors = |path: &str| {
-            if path.is_empty() {
-                return;
-            }
-            let mut acc = String::new();
-            for seg in path.split('/') {
-                if !acc.is_empty() {
-                    acc.push('/');
-                }
-                acc.push_str(seg);
-                set.insert(acc.clone());
-            }
-        };
-        for f in &self.folders {
-            add_with_ancestors(f);
-        }
-        for m in &self.macros {
-            add_with_ancestors(&m.folder);
-        }
-        set.into_iter().collect()
+        folders::with_ancestors(
+            self.folders.iter().map(String::as_str).chain(self.macros.iter().map(|m| m.folder.as_str())),
+        )
     }
 
     /// Creates an empty folder (no-op if it already exists). Returns whether new.
     pub fn add_folder(&mut self, name: &str) -> bool {
-        let name = name.trim();
-        if name.is_empty() || self.folders.iter().any(|f| f == name) {
-            return false;
-        }
-        self.folders.push(name.to_owned());
-        true
+        folders::add(&mut self.folders, name)
     }
 
     /// Removes a folder and all its subfolders, moving affected macros to root.
     pub fn remove_folder(&mut self, name: &str) {
-        let prefix = format!("{name}/");
-        self.folders.retain(|f| f != name && !f.starts_with(&prefix));
+        folders::remove(&mut self.folders, name);
         for m in &mut self.macros {
-            if m.folder == name || m.folder.starts_with(&prefix) {
+            if folders::is_within(&m.folder, name) {
                 m.folder.clear();
             }
         }
@@ -190,28 +167,9 @@ impl MacroStore {
 
     /// Renames a folder (and re-paths its subfolders and the macros within).
     pub fn rename_folder(&mut self, old: &str, new: &str) {
-        let new = new.trim();
-        if new.is_empty() || new == old {
-            return;
-        }
-        let prefix = format!("{old}/");
-        let repath = |f: &str| -> Option<String> {
-            if f == old {
-                Some(new.to_owned())
-            } else {
-                f.strip_prefix(&prefix).map(|rest| format!("{new}/{rest}"))
-            }
-        };
-        for folder in &mut self.folders {
-            if let Some(updated) = repath(folder) {
-                *folder = updated;
-            }
-        }
-        if !self.folders.iter().any(|f| f == new) {
-            self.folders.push(new.to_owned());
-        }
+        let Some(new) = folders::rename(&mut self.folders, old, new) else { return };
         for m in &mut self.macros {
-            if let Some(updated) = repath(&m.folder) {
+            if let Some(updated) = folders::repath(&m.folder, old, new) {
                 m.folder = updated;
             }
         }
