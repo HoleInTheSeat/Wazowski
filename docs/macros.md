@@ -30,6 +30,15 @@ Organize macros into **folders** (nestable), just like the session manager:
 - **Drag** a macro onto a folder to move it there; a macro's right-click menu has
   **Move to root** to take it back out.
 
+## Selecting several
+
+Click a macro to select it, **Ctrl-click** to add or remove one, and
+**Shift-click** to select a range. Right-click any selected macro to act on all
+of them: **Delete**, **Duplicate**, **Export selected…**, **Move to**, or
+**Set color / icon…**. Folders work the same way (select folders, then
+right-click for **Move folders to** or **Set color / icon…**). Selecting macros
+clears a folder selection and vice versa, just like the session list.
+
 ## Import & export
 
 The Macros header has **Import** and **Export** buttons:

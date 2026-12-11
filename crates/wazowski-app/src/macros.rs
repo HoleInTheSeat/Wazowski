@@ -127,6 +127,11 @@ struct MacrosFile {
     macros: Vec<Macro>,
 }
 
+fn write_file(file: &MacrosFile, path: &std::path::Path) -> Result<()> {
+    let text = toml::to_string_pretty(file).context("could not serialize macros")?;
+    fs::write(path, text).with_context(|| format!("could not write {}", path.display()))
+}
+
 /// What a macros file holds, for importing.
 pub struct MacrosImport {
     pub macros: Vec<Macro>,
@@ -248,9 +253,21 @@ impl MacroStore {
     /// Writes all macros to `path` as a standalone macros file (plain TOML). The
     /// steps are stored verbatim, so the file is not encrypted.
     pub fn export_to(&self, path: &std::path::Path) -> Result<()> {
-        let file = self.to_file();
-        let text = toml::to_string_pretty(&file).context("could not serialize macros")?;
-        fs::write(path, text).with_context(|| format!("could not write {}", path.display()))
+        write_file(&self.to_file(), path)
+    }
+
+    /// Like [`export_to`](Self::export_to) but only the macros at `indices`,
+    /// with the folders they sit in (and those folders' looks).
+    pub fn export_selected(&self, path: &std::path::Path, indices: &[usize]) -> Result<()> {
+        let macros: Vec<Macro> = indices.iter().filter_map(|&i| self.macros.get(i).cloned()).collect();
+        let folders = folders::with_ancestors(macros.iter().map(|m| m.folder.as_str()));
+        let folder_looks = self
+            .folder_looks
+            .iter()
+            .filter(|(path, _)| folders.contains(path))
+            .map(|(path, look)| (path.clone(), look.clone()))
+            .collect();
+        write_file(&MacrosFile { folders, folder_looks, macros }, path)
     }
 
     /// Reads macros and folders from a standalone macros file at `path` (does not
@@ -375,6 +392,32 @@ mod tests {
         // Older files without folder looks still load.
         let old: MacrosFile = toml::from_str("folders = [\"a\"]\n").unwrap();
         assert!(old.folder_looks.is_empty());
+    }
+
+    #[test]
+    fn export_selected_writes_only_those_macros_and_their_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = MacroStore::empty();
+        let mk = |name: &str, folder: &str| Macro {
+            name: name.into(),
+            steps: Vec::new(),
+            icon: String::new(),
+            color: None,
+            description: String::new(),
+            folder: folder.into(),
+            shortcut: None,
+        };
+        store.macros = vec![mk("a", "Ops/Core"), mk("b", "Other"), mk("c", "")];
+        store.add_folder("Empty");
+        store.set_folder_look("Ops", FolderLook { icon: "o".into(), ..Default::default() });
+        store.set_folder_look("Other", FolderLook { icon: "x".into(), ..Default::default() });
+        let path = dir.path().join("m.toml");
+        store.export_selected(&path, &[0, 2]).unwrap();
+        let back = MacroStore::import_from(&path).unwrap();
+        let names: Vec<_> = back.macros.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["a", "c"]);
+        assert_eq!(back.folders, ["Ops", "Ops/Core"]);
+        assert_eq!(back.folder_looks.keys().collect::<Vec<_>>(), ["Ops"]);
     }
 
     #[test]

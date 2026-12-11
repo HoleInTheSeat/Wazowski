@@ -782,7 +782,8 @@ enum Dialog {
     /// Confirm running a macro, showing its steps and where they go.
     ConfirmMacro { index: usize, target: MacroTarget },
     /// Warn that exporting macros writes plain, unencrypted text before saving.
-    ConfirmExportMacros,
+    /// Confirm exporting macros: all of them, or just these indices.
+    ConfirmExportMacros(Option<Vec<usize>>),
     /// Create a macro folder under `parent` ("" = root) with the entered name
     /// and optional icon/color/description.
     MacroFolder { parent: String, name: String, look: crate::macros::FolderLook, error: Option<String> },
@@ -793,12 +794,10 @@ enum Dialog {
     About,
     /// Prompt for a username/password at connect time.
     ConnectCreds(Box<ConnectCredsForm>),
-    /// Apply a color and/or icon to several selected sessions — or folders, when
-    /// `folders` is set (then `ids` holds folder paths) — at once.
+    /// Apply a color and/or icon to several selected sessions, macros, or
+    /// folders of either at once.
     BulkStyle {
-        store: StoreId,
-        ids: Vec<String>,
-        folders: bool,
+        target: StyleTarget,
         icon: String,
         color: Option<[u8; 3]>,
         set_icon: bool,
@@ -1427,6 +1426,12 @@ pub struct App {
     sel_anchor: Option<String>,
     sel_folders: HashSet<String>,
     sel_folder_anchor: Option<String>,
+    /// Multi-selection in the macros tree (macro indices / folder paths), with
+    /// Shift-range anchors. Macros and folders are selected exclusively.
+    macro_sel: HashSet<usize>,
+    macro_sel_anchor: Option<usize>,
+    macro_folder_sel: HashSet<String>,
+    macro_folder_anchor: Option<String>,
     /// Set when keyboard navigation moves the cursor, so the newly selected row
     /// scrolls into view on the next render (then cleared).
     scroll_to_selected: bool,
@@ -1919,6 +1924,10 @@ impl App {
             sel_anchor: None,
             sel_folders: HashSet::new(),
             sel_folder_anchor: None,
+            macro_sel: HashSet::new(),
+            macro_sel_anchor: None,
+            macro_folder_sel: HashSet::new(),
+            macro_folder_anchor: None,
             scroll_to_selected: false,
             tree_focus: true,
             focus_active_pane: false,
@@ -5930,21 +5939,10 @@ impl App {
         let needle = self.filter_macros.to_lowercase();
 
         // Snapshot the matching macros and build the folder tree.
-        let rows: Vec<MacroRow> = self
-            .macros
-            .macros
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| needle.is_empty() || m.name.to_lowercase().contains(&needle))
-            .map(|(idx, m)| MacroRow {
-                idx,
-                name: m.name.clone(),
-                icon: m.icon.clone(),
-                color: m.color,
-                desc: m.description.clone(),
-                folder: m.folder.clone(),
-            })
-            .collect();
+        let (rows, _, _) = self.macro_tree();
+        // Drop selected indices that no longer exist (e.g. after an edit).
+        let count = self.macros.macros.len();
+        self.macro_sel.retain(|&i| i < count);
         let folders = self.macros.folders();
         let empty_store = self.macros.macros.is_empty();
         let mut root = MacroNode::default();
@@ -5958,15 +5956,23 @@ impl App {
             root.at(&row.folder).items.push(ri);
         }
 
+        let cx = MacroTreeCx {
+            store: &self.macros,
+            rows: &rows,
+            filter: &needle,
+            sel: &self.macro_sel,
+            folder_sel: &self.macro_folder_sel,
+            folders: &folders,
+        };
         let w = pane_scroll(ui, |ui| {
             if empty_store && folders.is_empty() {
                 ui.label(RichText::new("No macros yet. Click + to add one.").weak());
             }
             for &ri in &root.items {
-                macro_row_ui(ui, &rows[ri], &mut act);
+                macro_row_ui(ui, &cx, &rows[ri], &mut act);
             }
             for (seg, child) in root.sorted_children() {
-                render_macro_folder(ui, &self.macros, seg, seg, child, &rows, &needle, &mut act);
+                render_macro_folder(ui, &cx, seg, seg, child, &mut act);
             }
             // Right-click the blank area below the list for New macro / New folder.
             // `interact` (not an allocation) so it doesn't affect the pane's width.
@@ -6014,7 +6020,79 @@ impl App {
             }
             Some(MacroAct::Delete(i)) => {
                 self.macros.macros.remove(i);
+                // Indices after `i` shifted; a stale selection would point elsewhere.
+                self.clear_macro_selection();
                 self.save_macros();
+            }
+            Some(MacroAct::Select { idx, ctrl, shift }) => self.update_macro_selection(idx, ctrl, shift),
+            Some(MacroAct::SelectFolder { path, ctrl, shift }) => {
+                self.update_macro_folder_selection(path, ctrl, shift);
+            }
+            Some(MacroAct::BulkDelete(mut indices)) => {
+                // Highest first, so earlier removals don't shift later indices.
+                indices.sort_unstable_by(|a, b| b.cmp(a));
+                for i in indices {
+                    if i < self.macros.macros.len() {
+                        self.macros.macros.remove(i);
+                    }
+                }
+                self.clear_macro_selection();
+                self.save_macros();
+            }
+            Some(MacroAct::BulkDuplicate(indices)) => {
+                for i in indices {
+                    if let Some(original) = self.macros.macros.get(i) {
+                        let mut copy = original.clone();
+                        copy.name = format!("{} copy", copy.name);
+                        self.macros.macros.push(copy);
+                    }
+                }
+                self.clear_macro_selection();
+                self.save_macros();
+            }
+            Some(MacroAct::BulkExport(indices)) => {
+                self.dialog = Dialog::ConfirmExportMacros(Some(indices));
+            }
+            Some(MacroAct::BulkMove(indices, folder)) => {
+                for i in indices {
+                    self.macros.move_to_folder(i, &folder);
+                }
+                self.save_macros();
+            }
+            Some(MacroAct::BulkStyle(indices)) => {
+                self.dialog = Dialog::BulkStyle {
+                    target: StyleTarget::Macros(indices),
+                    icon: String::new(),
+                    color: None,
+                    set_icon: false,
+                    set_color: false,
+                };
+            }
+            Some(MacroAct::BulkMoveFolders(paths, parent)) => {
+                // Each selected subtree once (a selected ancestor carries its
+                // selected descendants along).
+                for path in top_level_folders(&paths) {
+                    let new = dialogs::join_folder(&parent, dialogs::split_folder(&path).1);
+                    if new == path {
+                        continue;
+                    }
+                    if folders::is_within(&parent, &path) {
+                        self.error = Some(format!("Can't move “{path}” into itself"));
+                        continue;
+                    }
+                    self.macros.rename_folder(&path, &new);
+                }
+                self.clear_macro_selection();
+                self.save_macros();
+            }
+            Some(MacroAct::BulkStyleFolders(paths)) => {
+                self.dialog = Dialog::BulkStyle {
+                    target: StyleTarget::MacroFolders(paths),
+                    icon: String::new(),
+                    color: None,
+                    set_icon: false,
+                    set_color: false,
+                };
             }
             Some(MacroAct::New(folder)) => {
                 self.dialog = Dialog::MacroEdit(MacroForm {
@@ -6031,7 +6109,7 @@ impl App {
                 });
             }
             Some(MacroAct::Import) => self.import_macros(),
-            Some(MacroAct::Export) => self.dialog = Dialog::ConfirmExportMacros,
+            Some(MacroAct::Export) => self.dialog = Dialog::ConfirmExportMacros(None),
             Some(MacroAct::MoveTo(i, folder)) => {
                 self.macros.move_to_folder(i, &folder);
                 self.save_macros();
@@ -6051,6 +6129,7 @@ impl App {
             }
             Some(MacroAct::DeleteFolder(path)) => {
                 self.macros.remove_folder(&path);
+                self.clear_macro_selection();
                 self.save_macros();
             }
             None => {}
@@ -6568,9 +6647,7 @@ impl App {
             }
             TreeAction::BulkStyle(store, ids) => {
                 self.dialog = Dialog::BulkStyle {
-                    store,
-                    ids,
-                    folders: false,
+                    target: StyleTarget::Sessions(store, ids),
                     icon: String::new(),
                     color: None,
                     set_icon: false,
@@ -6618,9 +6695,7 @@ impl App {
             }
             TreeAction::BulkStyleFolders(store, folders) => {
                 self.dialog = Dialog::BulkStyle {
-                    store,
-                    ids: folders,
-                    folders: true,
+                    target: StyleTarget::SessionFolders(store, folders),
                     icon: String::new(),
                     color: None,
                     set_icon: false,
@@ -6659,34 +6734,12 @@ impl App {
             self.sel_ids.clear();
             self.sel_anchor = None;
         }
-        if shift && self.sel_anchor.is_some() {
-            let anchor = self.sel_anchor.clone().unwrap();
-            let order = self.session_visible_order(&store);
-            let (ai, bi) = (
-                order.iter().position(|x| *x == anchor),
-                order.iter().position(|x| *x == id),
-            );
-            if let (Some(mut a), Some(mut b)) = (ai, bi) {
-                if a > b {
-                    std::mem::swap(&mut a, &mut b);
-                }
-                self.sel_ids = order[a..=b].iter().cloned().collect();
-            } else {
-                // Anchor no longer visible — fall back to a single selection.
-                self.sel_ids.clear();
-                self.sel_ids.insert(id.clone());
-                self.sel_anchor = Some(id);
-            }
-        } else if ctrl {
-            if !self.sel_ids.remove(&id) {
-                self.sel_ids.insert(id.clone());
-            }
-            self.sel_anchor = Some(id);
+        let order = if shift && self.sel_anchor.is_some() {
+            self.session_visible_order(&store)
         } else {
-            self.sel_ids.clear();
-            self.sel_ids.insert(id.clone());
-            self.sel_anchor = Some(id);
-        }
+            Vec::new()
+        };
+        click_select(&mut self.sel_ids, &mut self.sel_anchor, id, ctrl, shift, &order);
         if self.sel_ids.is_empty() {
             self.clear_selection();
         }
@@ -6731,34 +6784,91 @@ impl App {
             self.sel_folders.clear();
             self.sel_folder_anchor = None;
         }
-        if shift && self.sel_folder_anchor.is_some() {
-            let anchor = self.sel_folder_anchor.clone().unwrap();
-            let order = self.folder_visible_order(&store);
-            let (ai, bi) =
-                (order.iter().position(|x| *x == anchor), order.iter().position(|x| *x == path));
-            if let (Some(mut a), Some(mut b)) = (ai, bi) {
-                if a > b {
-                    std::mem::swap(&mut a, &mut b);
-                }
-                self.sel_folders = order[a..=b].iter().cloned().collect();
-            } else {
-                self.sel_folders.clear();
-                self.sel_folders.insert(path.clone());
-                self.sel_folder_anchor = Some(path);
-            }
-        } else if ctrl {
-            if !self.sel_folders.remove(&path) {
-                self.sel_folders.insert(path.clone());
-            }
-            self.sel_folder_anchor = Some(path);
+        let order = if shift && self.sel_folder_anchor.is_some() {
+            self.folder_visible_order(&store)
         } else {
-            self.sel_folders.clear();
-            self.sel_folders.insert(path.clone());
-            self.sel_folder_anchor = Some(path);
-        }
+            Vec::new()
+        };
+        click_select(&mut self.sel_folders, &mut self.sel_folder_anchor, path, ctrl, shift, &order);
         if self.sel_folders.is_empty() {
             self.clear_selection();
         }
+    }
+
+    /// Clears the macro and macro-folder multi-selection.
+    fn clear_macro_selection(&mut self) {
+        self.macro_sel.clear();
+        self.macro_sel_anchor = None;
+        self.macro_folder_sel.clear();
+        self.macro_folder_anchor = None;
+    }
+
+    /// Applies a click on macro `idx` to the macro selection (Ctrl toggles,
+    /// Shift selects a range in display order). Clears any folder selection.
+    fn update_macro_selection(&mut self, idx: usize, ctrl: bool, shift: bool) {
+        self.macro_folder_sel.clear();
+        self.macro_folder_anchor = None;
+        let order = if shift && self.macro_sel_anchor.is_some() {
+            self.macro_tree().1
+        } else {
+            Vec::new()
+        };
+        click_select(&mut self.macro_sel, &mut self.macro_sel_anchor, idx, ctrl, shift, &order);
+    }
+
+    /// Applies a click on macro folder `path` to the folder selection.
+    fn update_macro_folder_selection(&mut self, path: String, ctrl: bool, shift: bool) {
+        self.macro_sel.clear();
+        self.macro_sel_anchor = None;
+        let order = if shift && self.macro_folder_anchor.is_some() {
+            self.macro_tree().2
+        } else {
+            Vec::new()
+        };
+        click_select(&mut self.macro_folder_sel, &mut self.macro_folder_anchor, path, ctrl, shift, &order);
+    }
+
+    /// The macro tree as drawn (honouring the filter): its rows, the macro
+    /// indices in display order, and the folder paths in display order — the
+    /// orders Shift-range selection walks.
+    fn macro_tree(&self) -> (Vec<MacroRow>, Vec<usize>, Vec<String>) {
+        let needle = self.filter_macros.to_lowercase();
+        let rows: Vec<MacroRow> = self
+            .macros
+            .macros
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| needle.is_empty() || m.name.to_lowercase().contains(&needle))
+            .map(|(idx, m)| MacroRow {
+                idx,
+                name: m.name.clone(),
+                icon: m.icon.clone(),
+                color: m.color,
+                desc: m.description.clone(),
+                folder: m.folder.clone(),
+            })
+            .collect();
+        let mut root = MacroNode::default();
+        if needle.is_empty() {
+            // Keep empty folders visible when not filtering.
+            for f in self.macros.folders() {
+                root.at(&f);
+            }
+        }
+        for (ri, row) in rows.iter().enumerate() {
+            root.at(&row.folder).items.push(ri);
+        }
+        let (mut macros, mut folders) = (Vec::new(), Vec::new());
+        fn walk(prefix: &str, node: &MacroNode, rows: &[MacroRow], m: &mut Vec<usize>, f: &mut Vec<String>) {
+            m.extend(node.items.iter().map(|&ri| rows[ri].idx));
+            for (seg, child) in node.sorted_children() {
+                let full = dialogs::join_folder(prefix, seg);
+                f.push(full.clone());
+                walk(&full, child, rows, m, f);
+            }
+        }
+        walk("", &root, &rows, &mut macros, &mut folders);
+        (rows, macros, folders)
     }
 
     /// Folder paths of `store` in the order the tree renders them (depth-first,
@@ -9676,7 +9786,7 @@ impl App {
             Dialog::DropMenu { .. } => self.show_drop_menu(ctx),
             Dialog::MacroEdit(_) => self.show_macro_edit(ctx),
             Dialog::ConfirmMacro { .. } => self.show_confirm_macro(ctx),
-            Dialog::ConfirmExportMacros => self.show_confirm_export_macros(ctx),
+            Dialog::ConfirmExportMacros(_) => self.show_confirm_export_macros(ctx),
             Dialog::MacroFolder { .. } => self.show_macro_folder(ctx),
             Dialog::EditMacroFolder { .. } => self.show_edit_macro_folder(ctx),
             Dialog::About => self.show_about(ctx),
@@ -9690,11 +9800,8 @@ impl App {
     fn show_bulk_style(&mut self, ctx: &egui::Context) {
         let mut apply = false;
         let mut cancel = false;
-        if let Dialog::BulkStyle { ids, folders, icon, color, set_icon, set_color, .. } =
-            &mut self.dialog
-        {
-            let count = ids.len();
-            let kind = if *folders { "folders" } else { "sessions" };
+        if let Dialog::BulkStyle { target, icon, color, set_icon, set_color } = &mut self.dialog {
+            let (count, kind) = target.describe();
             egui::Modal::new(egui::Id::unique("bulk-style")).show(ctx, |ui| {
                 ui.set_width(320.0);
                 ui.heading("Set color / icon");
@@ -9735,35 +9842,66 @@ impl App {
             return;
         }
         if apply
-            && let Dialog::BulkStyle { store, ids, folders, icon, color, set_icon, set_color } =
+            && let Dialog::BulkStyle { target, icon, color, set_icon, set_color } =
                 std::mem::replace(&mut self.dialog, Dialog::None)
         {
             let mut last = Ok(());
-            if folders {
-                for path in &ids {
-                    // Merge into the existing style so an unchecked field is kept.
-                    let mut style = self.store_folder_style(&store, path).unwrap_or_default();
-                    if set_icon {
-                        style.icon = icon.trim().to_owned();
+            let icon = icon.trim();
+            match target {
+                StyleTarget::Macros(indices) => {
+                    for i in indices {
+                        if let Some(m) = self.macros.macros.get_mut(i) {
+                            if set_icon {
+                                m.icon = icon.to_owned();
+                            }
+                            if set_color {
+                                m.color = color;
+                            }
+                        }
                     }
-                    if set_color {
-                        style.color = color;
-                    }
-                    if let Err(e) = self.store_set_folder_style(&store, path, style) {
-                        last = Err(e);
-                    }
+                    self.save_macros();
                 }
-            } else {
-                for id in &ids {
-                    if let Some(mut s) = self.session_in(&store, id) {
+                StyleTarget::MacroFolders(paths) => {
+                    for path in paths {
+                        // Merge into the existing look so an unchecked field is kept.
+                        let mut look = self.macros.folder_look(&path).cloned().unwrap_or_default();
                         if set_icon {
-                            s.icon = icon.trim().to_owned();
+                            look.icon = icon.to_owned();
                         }
                         if set_color {
-                            s.color = color;
+                            look.color = color;
                         }
-                        if let Err(e) = self.store_upsert(&store, s) {
+                        self.macros.set_folder_look(&path, look);
+                    }
+                    self.save_macros();
+                }
+                StyleTarget::SessionFolders(store, ids) => {
+                    for path in &ids {
+                        // Merge into the existing style so an unchecked field is kept.
+                        let mut style = self.store_folder_style(&store, path).unwrap_or_default();
+                        if set_icon {
+                            style.icon = icon.to_owned();
+                        }
+                        if set_color {
+                            style.color = color;
+                        }
+                        if let Err(e) = self.store_set_folder_style(&store, path, style) {
                             last = Err(e);
+                        }
+                    }
+                }
+                StyleTarget::Sessions(store, ids) => {
+                    for id in &ids {
+                        if let Some(mut s) = self.session_in(&store, id) {
+                            if set_icon {
+                                s.icon = icon.to_owned();
+                            }
+                            if set_color {
+                                s.color = color;
+                            }
+                            if let Err(e) = self.store_upsert(&store, s) {
+                                last = Err(e);
+                            }
                         }
                     }
                 }
@@ -10301,6 +10439,8 @@ impl App {
     /// Warns that a macro export is plain, unencrypted text (and may contain
     /// secrets the user typed into steps) before opening the save dialog.
     fn show_confirm_export_macros(&mut self, ctx: &egui::Context) {
+        let Dialog::ConfirmExportMacros(selected) = &self.dialog else { return };
+        let selected = selected.clone();
         let choice = dialogs::confirm(
             ctx,
             "export-macros",
@@ -10332,7 +10472,11 @@ impl App {
                 .add_filter("TOML", &["toml"])
                 .save_file()
         {
-            match self.macros.export_to(&path) {
+            let result = match &selected {
+                Some(indices) => self.macros.export_selected(&path, indices),
+                None => self.macros.export_to(&path),
+            };
+            match result {
                 Ok(()) => {
                     self.dialog = Dialog::Notice {
                         title: "Macros exported".into(),
@@ -14315,6 +14459,18 @@ enum MacroAct {
     EditFolder(String),
     /// Delete this folder (its macros move to root).
     DeleteFolder(String),
+    /// A click on a macro / folder row that changes the multi-selection.
+    Select { idx: usize, ctrl: bool, shift: bool },
+    SelectFolder { path: String, ctrl: bool, shift: bool },
+    /// Bulk actions on selected macros (indices).
+    BulkDelete(Vec<usize>),
+    BulkDuplicate(Vec<usize>),
+    BulkExport(Vec<usize>),
+    BulkMove(Vec<usize>, String),
+    BulkStyle(Vec<usize>),
+    /// Bulk actions on selected folders: move under a parent ("" = root), restyle.
+    BulkMoveFolders(Vec<String>, String),
+    BulkStyleFolders(Vec<String>),
 }
 
 /// A cheap per-frame snapshot of one macro's display fields.
@@ -14330,19 +14486,80 @@ struct MacroRow {
 /// The macro tree, holding indices into the row snapshot.
 type MacroNode = TreeNode<usize>;
 
+/// What the macro tree renderers share for one frame.
+struct MacroTreeCx<'a> {
+    store: &'a MacroStore,
+    rows: &'a [MacroRow],
+    /// Lowercased name filter ("" = none).
+    filter: &'a str,
+    sel: &'a HashSet<usize>,
+    folder_sel: &'a HashSet<String>,
+    /// Every folder path, for "Move to" menus.
+    folders: &'a [String],
+}
+
+/// A "Move to" submenu listing the root and every macro folder.
+fn macro_folder_menu(ui: &mut egui::Ui, label: &str, folders: &[String], mut chosen: impl FnMut(String)) {
+    ui.menu_button(label, |ui| {
+        if ui.button("(root)").clicked() {
+            chosen(String::new());
+            ui.close();
+        }
+        for folder in folders {
+            if ui.button(folder).clicked() {
+                chosen(folder.clone());
+                ui.close();
+            }
+        }
+    });
+}
+
 /// Renders one macro row: a draggable, selectable label with run/edit/… menu.
-fn macro_row_ui(ui: &mut egui::Ui, row: &MacroRow, act: &mut Option<MacroAct>) {
+fn macro_row_ui(ui: &mut egui::Ui, cx: &MacroTreeCx, row: &MacroRow, act: &mut Option<MacroAct>) {
     let glyph = if row.icon.is_empty() { icons::GEAR } else { row.icon.as_str() };
     let mut text = RichText::new(format!("{glyph} {}", row.name));
     if let Some([r, g, b]) = row.color {
         text = text.color(Color32::from_rgb(r, g, b));
     }
-    let resp = ui.add(egui::Button::selectable(false, text).sense(egui::Sense::click_and_drag()));
+    let selected = cx.sel.contains(&row.idx);
+    let resp = ui.add(egui::Button::selectable(selected, text).sense(egui::Sense::click_and_drag()));
     resp.dnd_set_drag_payload(MacroDrag(row.idx));
     if resp.double_clicked() {
         *act = Some(MacroAct::Run(row.idx, MacroTarget::ActivePane));
+    } else if resp.clicked() {
+        let (ctrl, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
+        *act = Some(MacroAct::Select { idx: row.idx, ctrl, shift });
     }
     let resp = if row.desc.is_empty() { resp } else { resp.on_hover_text(row.desc.as_str()) };
+    // Right-clicking a row that's part of a multi-selection acts on all of them.
+    if selected && cx.sel.len() > 1 {
+        resp.context_menu(|ui| {
+            let mut ids: Vec<usize> = cx.sel.iter().copied().collect();
+            ids.sort_unstable();
+            ui.label(RichText::new(format!("{} macros selected", ids.len())).weak());
+            ui.separator();
+            if ui.button("Delete").clicked() {
+                *act = Some(MacroAct::BulkDelete(ids.clone()));
+                ui.close();
+            }
+            if ui.button("Duplicate").clicked() {
+                *act = Some(MacroAct::BulkDuplicate(ids.clone()));
+                ui.close();
+            }
+            if ui.button("Export selected…").clicked() {
+                *act = Some(MacroAct::BulkExport(ids.clone()));
+                ui.close();
+            }
+            macro_folder_menu(ui, "Move to", cx.folders, |folder| {
+                *act = Some(MacroAct::BulkMove(ids.clone(), folder));
+            });
+            if ui.button("Set color / icon…").clicked() {
+                *act = Some(MacroAct::BulkStyle(ids.clone()));
+                ui.close();
+            }
+        });
+        return;
+    }
     resp.context_menu(|ui| {
         if ui.button("Run on active terminal").clicked() {
             *act = Some(MacroAct::Run(row.idx, MacroTarget::ActivePane));
@@ -14378,40 +14595,43 @@ fn macro_row_ui(ui: &mut egui::Ui, row: &MacroRow, act: &mut Option<MacroAct>) {
 
 /// Renders a macro folder (collapsible; double-click the name to toggle), its
 /// macros and subfolders, and its drop target / right-click menu.
-#[allow(clippy::too_many_arguments)]
 fn render_macro_folder(
     ui: &mut egui::Ui,
-    store: &MacroStore,
+    cx: &MacroTreeCx,
     segment: &str,
     full: &str,
     node: &MacroNode,
-    rows: &[MacroRow],
-    filter: &str,
     act: &mut Option<MacroAct>,
 ) {
-    let look = store.folder_look(full);
+    let look = cx.store.folder_look(full);
     let icon = look.map(|l| l.icon.as_str()).filter(|i| !i.is_empty()).unwrap_or(icons::FOLDER);
     let mut text = RichText::new(format!("{icon} {segment}"));
     if let Some([r, g, b]) = look.and_then(|l| l.color) {
         text = text.color(Color32::from_rgb(r, g, b));
     }
     let id = egui::Id::unique(("macro-folder", full));
+    let selected = cx.folder_sel.contains(full);
     let (_, header) = folder_header(
         ui,
         id,
         node.is_empty(),
-        !filter.is_empty(),
-        |ui| ui.add(egui::Button::new(text).frame(false).sense(egui::Sense::click())),
+        !cx.filter.is_empty(),
+        |ui| ui.add(egui::Button::selectable(selected, text).sense(egui::Sense::click())),
         |ui| {
             for &ri in &node.items {
-                macro_row_ui(ui, &rows[ri], act);
+                macro_row_ui(ui, cx, &cx.rows[ri], act);
             }
             for (seg, child) in node.sorted_children() {
                 let child_full = format!("{full}/{seg}");
-                render_macro_folder(ui, store, seg, &child_full, child, rows, filter, act);
+                render_macro_folder(ui, cx, seg, &child_full, child, act);
             }
         },
     );
+    // A single click selects (Ctrl/Shift extend); double-click toggles open.
+    if header.clicked() {
+        let (ctrl, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
+        *act = Some(MacroAct::SelectFolder { path: full.to_owned(), ctrl, shift });
+    }
     // Hover tooltip: the folder's description.
     if let Some(desc) = look.map(|l| l.description.as_str()).filter(|d| !d.is_empty()) {
         delayed_tooltip_lazy(ui, &header, || desc.to_owned());
@@ -14419,6 +14639,24 @@ fn render_macro_folder(
     // Dropping a macro onto the folder moves it here.
     if let Some(payload) = header.dnd_release_payload::<MacroDrag>() {
         *act = Some(MacroAct::MoveTo(payload.0, full.to_owned()));
+    }
+    // Right-clicking a folder that's part of a multi-selection acts on them all
+    // (move/restyle — bulk delete isn't offered, matching session folders).
+    if selected && cx.folder_sel.len() > 1 {
+        header.context_menu(|ui| {
+            let mut paths: Vec<String> = cx.folder_sel.iter().cloned().collect();
+            paths.sort();
+            ui.label(RichText::new(format!("{} folders selected", paths.len())).weak());
+            ui.separator();
+            macro_folder_menu(ui, "Move folders to", cx.folders, |parent| {
+                *act = Some(MacroAct::BulkMoveFolders(paths.clone(), parent));
+            });
+            if ui.button("Set color / icon…").clicked() {
+                *act = Some(MacroAct::BulkStyleFolders(paths.clone()));
+                ui.close();
+            }
+        });
+        return;
     }
     header.context_menu(|ui| {
         if ui.button("New macro…").clicked() {
@@ -14438,6 +14676,57 @@ fn render_macro_folder(
             ui.close();
         }
     });
+}
+
+/// What a bulk "Set color / icon" applies to.
+enum StyleTarget {
+    Sessions(StoreId, Vec<String>),
+    SessionFolders(StoreId, Vec<String>),
+    /// Macro indices.
+    Macros(Vec<usize>),
+    MacroFolders(Vec<String>),
+}
+
+impl StyleTarget {
+    /// `(count, noun)` for "Applies to N selected …".
+    fn describe(&self) -> (usize, &'static str) {
+        match self {
+            StyleTarget::Sessions(_, ids) => (ids.len(), "sessions"),
+            StyleTarget::SessionFolders(_, paths) | StyleTarget::MacroFolders(paths) => (paths.len(), "folders"),
+            StyleTarget::Macros(indices) => (indices.len(), "macros"),
+        }
+    }
+}
+
+/// Applies a click to a multi-selection, file-manager style: a plain click
+/// selects just `item`; Ctrl toggles it; Shift selects everything between the
+/// anchor and `item` in `order` (the visible order). The anchor moves on plain
+/// and Ctrl clicks, not Shift ones; a Shift click whose anchor is no longer
+/// visible falls back to a single selection.
+fn click_select<T: Clone + Eq + std::hash::Hash>(
+    sel: &mut HashSet<T>,
+    anchor: &mut Option<T>,
+    item: T,
+    ctrl: bool,
+    shift: bool,
+    order: &[T],
+) {
+    if shift && let Some(a) = anchor.as_ref() {
+        let range = (order.iter().position(|x| x == a), order.iter().position(|x| *x == item));
+        if let (Some(a), Some(b)) = range {
+            *sel = order[a.min(b)..=a.max(b)].iter().cloned().collect();
+            return;
+        }
+    } else if ctrl {
+        if !sel.remove(&item) {
+            sel.insert(item.clone());
+        }
+        *anchor = Some(item);
+        return;
+    }
+    sel.clear();
+    sel.insert(item.clone());
+    *anchor = Some(item);
 }
 
 /// The folders in `folders` that aren't nested under another folder in the set, so
@@ -15546,6 +15835,33 @@ fn step_editor(ui: &mut egui::Ui, step: &mut Step) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn click_select_plain_ctrl_and_shift() {
+        let order = [1, 2, 3, 4, 5];
+        let (mut sel, mut anchor) = (HashSet::new(), None);
+        let sorted = |s: &HashSet<i32>| {
+            let mut v: Vec<_> = s.iter().copied().collect();
+            v.sort();
+            v
+        };
+        // Plain click: just that one; it becomes the anchor.
+        click_select(&mut sel, &mut anchor, 2, false, false, &order);
+        assert_eq!((sorted(&sel), anchor), (vec![2], Some(2)));
+        // Shift: the range from the anchor, either direction; anchor stays.
+        click_select(&mut sel, &mut anchor, 4, false, true, &order);
+        assert_eq!((sorted(&sel), anchor), (vec![2, 3, 4], Some(2)));
+        click_select(&mut sel, &mut anchor, 1, false, true, &order);
+        assert_eq!(sorted(&sel), vec![1, 2]);
+        // Ctrl toggles and moves the anchor.
+        click_select(&mut sel, &mut anchor, 5, true, false, &order);
+        assert_eq!((sorted(&sel), anchor), (vec![1, 2, 5], Some(5)));
+        click_select(&mut sel, &mut anchor, 1, true, false, &order);
+        assert_eq!(sorted(&sel), vec![2, 5]);
+        // Shift with an anchor that's no longer visible: single selection.
+        click_select(&mut sel, &mut anchor, 3, false, true, &[3, 4]);
+        assert_eq!((sorted(&sel), anchor), (vec![3], Some(3)));
+    }
 
     #[test]
     fn quick_connect_parses_hosts_ports_and_ipv6() {
