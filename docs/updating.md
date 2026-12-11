@@ -5,9 +5,34 @@ Wazowski can update itself from its GitHub Releases.
 ## Checking for updates
 
 - Open the **app menu** (the Wazowski icon at the top-left) → **Check for
-  updates…**. Wazowski also checks quietly on startup; when a newer version is
-  out, the menu shows **⬆ Update to vX.Y.Z…**.
+  updates…** at any time.
+- Wazowski also checks **automatically** at startup and then **every 3 hours**
+  while it's open. When a newer version is out:
+  - a **dot** appears on the app-menu icon, and the menu shows
+    **⬆ Update to vX.Y.Z…**;
+  - if the startup check finds it, the **update dialog pops up** (once the
+    vault-unlock or any other dialog is closed). Besides installing, it offers
+    **Maybe later** (ask again next launch), **Ignore this version** (no pop-up
+    or dot until a newer version comes out) and **Do not alert for future
+    versions** (no more pop-ups; the menu dot still shows).
+- **Security updates stand out**: the dot and menu item turn **red**, and the
+  dialog is headed **⚠ Security update**. This shows whenever *any* release
+  between your version and the latest is a security fix.
 - The update dialog shows the new version and its release notes.
+- If your copy is managed by a package manager Wazowski can't drive (e.g. a
+  system `apt` install), the dialog explains how to update there and links to
+  the release instead of offering **Download & install**.
+
+### Update settings
+
+**Settings → General → Updates**:
+
+- **Check for updates automatically** — on by default. Turn it off and Wazowski
+  never contacts GitHub on its own; use **Check for updates…** instead.
+- **Do not alert for future versions** — the same as the dialog button; the menu
+  dot still appears.
+- **Ignoring version X — Stop ignoring** appears after you chose **Ignore this
+  version**.
 
 ## Installing an update
 

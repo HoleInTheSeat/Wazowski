@@ -191,6 +191,12 @@ gh run list --branch main --limit 1   # last CI run should be success
    `.exe`), and macOS (`-macos-aarch64` binary + `.dmg`). If macOS is missing, see
    the caveat above.
 
+> **Security release?** Add **`[security]`** to the release title or notes
+> (e.g. `gh release edit vX.Y.Z --title "vX.Y.Z [security]"`). Running copies
+> then show a **red** update dot and a **⚠ Security update** dialog — also for
+> anyone several versions behind, since the app checks every release newer than
+> theirs.
+
 > **Forgot the tag?** If you pushed the "Release X.Y.Z" commit but no release
 > appeared, you likely skipped the tag push — the commit only changes the version
 > *number*; the **tag** is what ships it. Just create and push the tag on that

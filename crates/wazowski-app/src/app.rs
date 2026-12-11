@@ -311,6 +311,10 @@ fn settings_category_terms(cat: SettingsCategory) -> &'static [&'static str] {
             "https",
             "scheme",
             "browser",
+            "update",
+            "check for updates",
+            "alert",
+            "ignore version",
         ],
         SettingsCategory::Tabs => &[
             "new tab", "placement", "duplicate", "far right", "switch", "open tab", "reconnect",
@@ -678,6 +682,21 @@ impl VaultState {
 
 /// A modal dialog, at most one at a time.
 /// The stage of the software-update dialog.
+/// Draws the "update available" badge on the top-right corner of the menu icon.
+fn paint_update_dot(ui: &egui::Ui, rect: egui::Rect, color: Option<Color32>) {
+    let Some(color) = color else { return };
+    let center = egui::pos2(rect.right() - 3.0, rect.top() + 3.0);
+    let painter = ui.painter();
+    // A ring in the panel color separates the dot from the icon underneath.
+    painter.circle_filled(center, 4.5, ui.visuals().panel_fill);
+    painter.circle_filled(center, 3.5, color);
+}
+
+/// Color for security-update indicators (menu dot, menu item, dialog banner).
+const UPDATE_SECURITY_COLOR: Color32 = Color32::from_rgb(235, 90, 70);
+/// Color for ordinary update indicators.
+const UPDATE_COLOR: Color32 = Color32::from_rgb(120, 200, 120);
+
 enum UpdatePhase {
     Checking,
     UpToDate,
@@ -1287,6 +1306,17 @@ pub struct App {
     update_apply: Option<crate::update::ApplyHandle>,
     /// A newer release found by a check (for the menu's "update available" hint).
     update_available: Option<crate::update::Release>,
+    /// Whether the in-flight `update_check` is the quiet startup one — the only
+    /// check whose result may pop up the update dialog unasked.
+    update_check_is_startup: bool,
+    /// When the last update check started (drives the periodic re-check).
+    last_update_check: Option<std::time::Instant>,
+    /// A release the startup check found, waiting for no other dialog to be open
+    /// before its pop-up shows.
+    update_popup_pending: Option<crate::update::Release>,
+    /// Whether the open update dialog was popped up automatically (it then offers
+    /// "Ignore this version" / "Do not alert for future versions").
+    update_prompted: bool,
     quick_connect: String,
     next_tab_id: u64,
     /// Set once the user has confirmed quitting, so the window is allowed to close.
@@ -1819,12 +1849,17 @@ impl App {
             dialog: Dialog::None,
             vault_migrated: false,
             install_kind: crate::update::install_kind(),
-            // A quiet check on startup surfaces a menu hint if an update is out.
-            update_check: Some(crate::update::CheckHandle::spawn(
-                crate::update::current_version().to_owned(),
-            )),
+            // A quiet check on startup (unless turned off) marks the menu if an
+            // update is out, and may pop up the update dialog.
+            update_check: settings
+                .auto_update_check
+                .then(|| crate::update::CheckHandle::spawn(crate::update::current_version().to_owned())),
             update_apply: None,
             update_available: None,
+            update_check_is_startup: settings.auto_update_check,
+            last_update_check: settings.auto_update_check.then(std::time::Instant::now),
+            update_popup_pending: None,
+            update_prompted: false,
             quick_connect: String::new(),
             next_tab_id: 1,
             quitting: false,
@@ -3832,7 +3867,15 @@ impl App {
     fn start_update_check(&mut self) {
         self.update_check =
             Some(crate::update::CheckHandle::spawn(crate::update::current_version().to_owned()));
+        self.update_check_is_startup = false;
+        self.update_prompted = false;
+        self.last_update_check = Some(std::time::Instant::now());
         self.dialog = Dialog::Update(UpdatePhase::Checking);
+    }
+
+    /// Whether the user chose "Ignore this version" for `version`.
+    fn update_ignored(&self, version: &str) -> bool {
+        self.settings.ignored_update_version.as_deref() == Some(version)
     }
 
     /// Polls the background update check / download workers and advances the UI.
@@ -3849,15 +3892,42 @@ impl App {
     }
 
     fn poll_updates(&mut self, ctx: &egui::Context) {
+        // Periodic quiet re-check, so an app left open for days still notices.
+        if self.settings.auto_update_check && self.update_check.is_none() && self.update_apply.is_none() {
+            let due = self
+                .last_update_check
+                .map(|t| t.elapsed() >= crate::update::CHECK_INTERVAL)
+                .unwrap_or(true);
+            if due {
+                self.update_check =
+                    Some(crate::update::CheckHandle::spawn(crate::update::current_version().to_owned()));
+                self.update_check_is_startup = false;
+                self.last_update_check = Some(std::time::Instant::now());
+            } else if let Some(t) = self.last_update_check {
+                ctx.request_repaint_after(crate::update::CHECK_INTERVAL.saturating_sub(t.elapsed()));
+            }
+        }
+        // The startup pop-up waits until no other dialog (e.g. vault unlock) is up.
+        if self.update_popup_pending.is_some() && matches!(self.dialog, Dialog::None) {
+            let rel = self.update_popup_pending.take().expect("checked above");
+            self.dialog = Dialog::Update(UpdatePhase::Available(rel));
+            self.update_prompted = true;
+        }
         if let Some(check) = &self.update_check {
             if let Some(outcome) = check.take() {
                 self.update_check = None;
                 let user_initiated = matches!(self.dialog, Dialog::Update(UpdatePhase::Checking));
+                let startup = std::mem::take(&mut self.update_check_is_startup);
                 match outcome {
                     crate::update::CheckOutcome::Available(rel) => {
                         self.update_available = Some(rel.clone());
                         if user_initiated {
                             self.dialog = Dialog::Update(UpdatePhase::Available(rel));
+                        } else if startup
+                            && self.settings.update_alerts
+                            && !self.update_ignored(&rel.version)
+                        {
+                            self.update_popup_pending = Some(rel);
                         }
                     }
                     crate::update::CheckOutcome::UpToDate => {
@@ -3927,10 +3997,24 @@ impl App {
         let mut minimize = false;
         let mut toggle_theme = false;
         let mut check_update = false;
-        let update_label = self
+        // The menu item for an available update, and the dot on the menu icon
+        // (hidden for a version the user chose to ignore). Security updates are red.
+        let can_self_update = self.install_kind.can_self_update();
+        let update_label = self.update_available.as_ref().map(|r| {
+            let text = match (r.security, can_self_update) {
+                (true, true) => format!("⚠ Security update to v{}…", r.version),
+                (true, false) => format!("⚠ Security update v{} available…", r.version),
+                (false, true) => format!("⬆ Update to v{}…", r.version),
+                // Package-managed installs update out-of-band; the dialog says how.
+                (false, false) => format!("⬆ v{} available…", r.version),
+            };
+            (text, if r.security { UPDATE_SECURITY_COLOR } else { UPDATE_COLOR })
+        });
+        let update_dot = self
             .update_available
             .as_ref()
-            .map(|r| format!("⬆ Update to v{}…", r.version));
+            .filter(|r| !self.update_ignored(&r.version))
+            .map(|r| if r.security { UPDATE_SECURITY_COLOR } else { UPDATE_COLOR });
 
         let bar = ui.horizontal(|ui| {
             ui.set_height(28.0);
@@ -3939,7 +4023,7 @@ impl App {
                             about: &mut bool,
                             quit: &mut bool,
                             check_update: &mut bool,
-                            update_label: &Option<String>| {
+                            update_label: &Option<(String, Color32)>| {
                 ui.set_min_width(150.0);
                 if ui.button("About Wazowski").clicked() {
                     *about = true;
@@ -3947,9 +4031,9 @@ impl App {
                 }
                 ui.separator();
                 match update_label {
-                    Some(label) => {
+                    Some((label, color)) => {
                         if ui
-                            .button(RichText::new(label).color(Color32::from_rgb(120, 200, 120)))
+                            .button(RichText::new(label).color(*color))
                             .clicked()
                         {
                             *check_update = true;
@@ -3974,15 +4058,20 @@ impl App {
                     tex.id(),
                     egui::vec2(18.0, 18.0),
                 ));
-                ui.menu_image_button(img, |ui| {
-                    app_menu(ui, &mut about, &mut quit, &mut check_update, &update_label)
-                })
-                .response
-                .on_hover_text("Menu");
+                let resp = ui
+                    .menu_image_button(img, |ui| {
+                        app_menu(ui, &mut about, &mut quit, &mut check_update, &update_label)
+                    })
+                    .response;
+                paint_update_dot(ui, resp.rect, update_dot);
+                resp.on_hover_text(if update_dot.is_some() { "Menu — update available" } else { "Menu" });
             } else {
-                ui.menu_button(icons::LIST, |ui| {
-                    app_menu(ui, &mut about, &mut quit, &mut check_update, &update_label)
-                });
+                let resp = ui
+                    .menu_button(icons::LIST, |ui| {
+                        app_menu(ui, &mut about, &mut quit, &mut check_update, &update_label)
+                    })
+                    .response;
+                paint_update_dot(ui, resp.rect, update_dot);
             }
             ui.label(RichText::new("Wazowski").strong());
 
@@ -4223,6 +4312,42 @@ impl App {
         })
         .response
         .on_hover_text("Scales the whole interface — text, widgets and spacing. Applies immediately.");
+
+        ui.add_space(12.0);
+        ui.label(RichText::new("Updates").strong());
+        if ui
+            .checkbox(&mut self.settings.auto_update_check, "Check for updates automatically")
+            .on_hover_text(
+                "At startup and every 3 hours, ask GitHub whether a newer release is out. \
+                 When off, Wazowski only checks when you pick \"Check for updates…\".",
+            )
+            .changed()
+        {
+            *changed = true;
+        }
+        ui.add_enabled_ui(self.settings.auto_update_check, |ui| {
+            let mut no_alerts = !self.settings.update_alerts;
+            if ui
+                .checkbox(&mut no_alerts, "Do not alert for future versions")
+                .on_hover_text(
+                    "Don't pop up the update dialog at startup. A dot on the menu icon still \
+                     shows when an update is out.",
+                )
+                .changed()
+            {
+                self.settings.update_alerts = !no_alerts;
+                *changed = true;
+            }
+        });
+        if let Some(v) = self.settings.ignored_update_version.clone() {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("Ignoring version {v}")).weak());
+                if ui.small_button("Stop ignoring").clicked() {
+                    self.settings.ignored_update_version = None;
+                    *changed = true;
+                }
+            });
+        }
     }
 
     fn settings_tabs(&mut self, ui: &mut egui::Ui, changed: &mut bool) {
@@ -4734,8 +4859,11 @@ impl App {
             Restart,
             OpenUrl(String),
             Recheck,
+            IgnoreVersion(String),
+            StopAlerts,
         }
         let mut act: Option<Act> = None;
+        let prompted = self.update_prompted;
         let can_update = self.install_kind.can_self_update();
         let is_rpm = matches!(self.install_kind, crate::update::InstallKind::Rpm(_));
         let current = crate::update::current_version();
@@ -4757,6 +4885,21 @@ impl App {
                         act = ui.button("OK").clicked().then_some(Act::Close);
                     }
                     UpdatePhase::Available(rel) => {
+                        if rel.security {
+                            ui.label(
+                                RichText::new("⚠ Security update")
+                                    .strong()
+                                    .color(UPDATE_SECURITY_COLOR),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "This update (or one since your version) fixes a security \
+                                     issue. Updating soon is recommended.",
+                                )
+                                .color(UPDATE_SECURITY_COLOR),
+                            );
+                            ui.add_space(4.0);
+                        }
                         ui.label(format!(
                             "Version {} is available — you have {current}.",
                             rel.version
@@ -4796,10 +4939,39 @@ impl App {
                             if ui.button("View release").clicked() {
                                 act = Some(Act::OpenUrl(rel.url.clone()));
                             }
-                            if ui.button("Later").clicked() {
+                            if !prompted && ui.button("Later").clicked() {
                                 act = Some(Act::Close);
                             }
                         });
+                        // Popped up unasked: offer ways to quiet it down.
+                        if prompted {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("Maybe later").clicked() {
+                                    act = Some(Act::Close);
+                                }
+                                if ui
+                                    .button("Ignore this version")
+                                    .on_hover_text(
+                                        "No pop-up or menu dot for this version; you'll hear \
+                                         about the next one.",
+                                    )
+                                    .clicked()
+                                {
+                                    act = Some(Act::IgnoreVersion(rel.version.clone()));
+                                }
+                                if ui
+                                    .button("Do not alert for future versions")
+                                    .on_hover_text(
+                                        "Stops this pop-up. The menu still shows a dot when an \
+                                         update is out. Re-enable in Settings → General.",
+                                    )
+                                    .clicked()
+                                {
+                                    act = Some(Act::StopAlerts);
+                                }
+                            });
+                        }
                     }
                     UpdatePhase::Downloading => {
                         ui.horizontal(|ui| {
@@ -4853,7 +5025,23 @@ impl App {
                 self.dialog = Dialog::None;
             }
             Some(Act::Recheck) => self.start_update_check(),
+            Some(Act::IgnoreVersion(v)) => {
+                self.settings.ignored_update_version = Some(v);
+                self.save_settings_or_report();
+                self.dialog = Dialog::None;
+            }
+            Some(Act::StopAlerts) => {
+                self.settings.update_alerts = false;
+                self.save_settings_or_report();
+                self.dialog = Dialog::None;
+            }
             None => {}
+        }
+    }
+
+    fn save_settings_or_report(&mut self) {
+        if let Err(e) = self.settings.save() {
+            self.error = Some(format!("Could not save settings: {e:#}"));
         }
     }
 

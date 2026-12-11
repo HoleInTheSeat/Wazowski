@@ -23,6 +23,17 @@ const USER_AGENT: &str = concat!("Wazowski/", env!("CARGO_PKG_VERSION"));
 
 /// This build's version (from Cargo).
 pub fn current_version() -> &'static str {
+    // Debug builds can pretend to be an older version, to exercise the update
+    // pop-up / menu dot: `WAZOWSKI_PRETEND_VERSION=2.0.0 cargo run`.
+    #[cfg(debug_assertions)]
+    {
+        static PRETEND: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        if let Some(v) = PRETEND
+            .get_or_init(|| std::env::var("WAZOWSKI_PRETEND_VERSION").ok().filter(|v| !v.is_empty()))
+        {
+            return v;
+        }
+    }
     env!("CARGO_PKG_VERSION")
 }
 
@@ -33,6 +44,9 @@ pub struct Release {
     pub version: String,
     pub notes: String,
     pub url: String,
+    /// Whether this release — or any release between the running version and
+    /// it — is marked as a security fix (see [`is_security_release`]).
+    pub security: bool,
     assets: Vec<Asset>,
 }
 
@@ -45,6 +59,12 @@ struct Asset {
 #[derive(Deserialize)]
 struct ReleaseJson {
     tag_name: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    draft: bool,
     #[serde(default)]
     body: String,
     #[serde(default)]
@@ -124,25 +144,70 @@ fn is_writable(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Fetches the latest non-prerelease release from GitHub.
-pub fn latest_release() -> Result<Release> {
-    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
-    let body = ureq::get(&url)
+/// How often a running Wazowski re-checks for updates (when automatic checks
+/// are on).
+pub const CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3 * 60 * 60);
+
+/// The marker that flags a release as a security fix. Put it in the release
+/// title or notes (case doesn't matter), e.g. `v2.12.1 [security]`.
+pub const SECURITY_MARKER: &str = "[security]";
+
+/// Whether a release's title or notes carry the [`SECURITY_MARKER`].
+pub fn is_security_release(name: &str, notes: &str) -> bool {
+    let marked = |s: &str| s.to_ascii_lowercase().contains(SECURITY_MARKER);
+    marked(name) || marked(notes)
+}
+
+fn github_get(url: &str) -> Result<String> {
+    ureq::get(url)
         .header("User-Agent", USER_AGENT)
         .header("Accept", "application/vnd.github+json")
         .call()
         .context("could not reach GitHub")?
         .into_body()
         .read_to_string()
-        .context("could not read the release response")?;
+        .context("could not read the release response")
+}
+
+impl ReleaseJson {
+    fn version(&self) -> &str {
+        self.tag_name.trim_start_matches('v')
+    }
+
+    fn is_security(&self) -> bool {
+        is_security_release(self.name.as_deref().unwrap_or(""), &self.body)
+    }
+}
+
+/// Fetches the latest non-prerelease release from GitHub.
+pub fn latest_release() -> Result<Release> {
+    let body = github_get(&format!("https://api.github.com/repos/{REPO}/releases/latest"))?;
     let rel: ReleaseJson =
         serde_json::from_str(&body).context("could not parse the release data")?;
     Ok(Release {
-        version: rel.tag_name.trim_start_matches('v').to_owned(),
+        version: rel.version().to_owned(),
+        security: rel.is_security(),
         notes: rel.body,
         url: rel.html_url,
         assets: rel.assets,
     })
+}
+
+/// Whether any published release newer than `current` is marked as a security
+/// fix — so someone two versions behind still sees that they're missing one,
+/// even if the very latest release isn't itself a security release.
+fn security_since(current: &str) -> Result<bool> {
+    let body = github_get(&format!("https://api.github.com/repos/{REPO}/releases?per_page=50"))?;
+    let releases: Vec<ReleaseJson> =
+        serde_json::from_str(&body).context("could not parse the release list")?;
+    Ok(any_security_since(&releases, current))
+}
+
+fn any_security_since(releases: &[ReleaseJson], current: &str) -> bool {
+    releases
+        .iter()
+        .filter(|r| !r.draft && !r.prerelease && is_newer(r.version(), current))
+        .any(ReleaseJson::is_security)
 }
 
 /// Whether `latest` is a newer version than `current`, by SemVer precedence:
@@ -416,7 +481,11 @@ impl CheckHandle {
         let out = cell.clone();
         std::thread::spawn(move || {
             let outcome = match latest_release() {
-                Ok(rel) if is_newer(&rel.version, &current) => CheckOutcome::Available(rel),
+                Ok(mut rel) if is_newer(&rel.version, &current) => {
+                    // Best-effort: a failed list fetch keeps the latest's own flag.
+                    rel.security |= security_since(&current).unwrap_or(false);
+                    CheckOutcome::Available(rel)
+                }
                 Ok(_) => CheckOutcome::UpToDate,
                 Err(e) => CheckOutcome::Error(format!("{e:#}")),
             };
@@ -503,6 +572,7 @@ mod tests {
             version: "2.0.6".into(),
             notes: String::new(),
             url: String::new(),
+            security: false,
             assets: vec![
                 Asset { name: "wazowski-v2.0.6-linux-x86_64".into(), browser_download_url: "a".into() },
                 Asset {
@@ -518,5 +588,40 @@ mod tests {
         // AppImage install picks the .AppImage, not the raw binary or rpm.
         let a = select_asset(&release, &InstallKind::AppImage("/x.AppImage".into())).unwrap();
         assert!(a.name.ends_with(".AppImage"));
+    }
+
+    fn rel(tag: &str, name: &str, body: &str, prerelease: bool) -> ReleaseJson {
+        ReleaseJson {
+            tag_name: tag.into(),
+            name: Some(name.into()),
+            prerelease,
+            draft: false,
+            body: body.into(),
+            html_url: String::new(),
+            assets: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn security_marker_in_title_or_notes() {
+        assert!(is_security_release("v2.12.1 [Security]", ""));
+        assert!(is_security_release("v2.12.1", "Fixes RSA timing. [SECURITY]"));
+        assert!(!is_security_release("v2.12.1", "security-ish wording, no marker"));
+    }
+
+    #[test]
+    fn security_found_in_any_newer_release() {
+        let list = [
+            rel("v2.13.0", "v2.13.0", "features", false),
+            rel("v2.12.1", "v2.12.1 [security]", "", false),
+            rel("v2.12.0", "v2.12.0", "", false),
+        ];
+        // On 2.12.0: the 2.12.1 security fix is still ahead → flagged.
+        assert!(any_security_since(&list, "2.12.0"));
+        // On 2.12.1: only 2.13.0 is newer, and it isn't a security release.
+        assert!(!any_security_since(&list, "2.12.1"));
+        // Pre-releases don't count.
+        let beta = [rel("v2.14.0-beta.1", "[security]", "", true)];
+        assert!(!any_security_since(&beta, "2.13.0"));
     }
 }

@@ -134,6 +134,19 @@ pub struct Settings {
     /// that tab instead of opening a second connection. Off by default.
     #[serde(default)]
     pub reuse_session_tab: bool,
+    /// Check GitHub for a new release automatically: at startup and then every
+    /// few hours. On by default; turning it off makes no network requests until
+    /// the user picks "Check for updates…".
+    #[serde(default = "default_true")]
+    pub auto_update_check: bool,
+    /// Pop up the update dialog when the startup check finds a new version.
+    /// Off = "Do not alert for future versions" (the menu dot still shows).
+    #[serde(default = "default_true")]
+    pub update_alerts: bool,
+    /// A version the user chose to ignore ("Ignore this version"): no pop-up or
+    /// menu dot for it, until a newer one is released.
+    #[serde(default)]
+    pub ignored_update_version: Option<String>,
     #[serde(skip)]
     path: Option<PathBuf>,
 }
@@ -152,6 +165,10 @@ pub fn clamp_ui_scale(scale: f32) -> f32 {
 }
 
 fn default_dark_mode() -> bool {
+    true
+}
+
+fn default_true() -> bool {
     true
 }
 
@@ -175,6 +192,9 @@ impl Default for Settings {
             window_size: None,
             window_pos: None,
             reuse_session_tab: false,
+            auto_update_check: true,
+            update_alerts: true,
+            ignored_update_version: None,
             path: None,
         }
     }
