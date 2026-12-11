@@ -678,9 +678,54 @@ fn foreground(cell: &Cell, palette: &Palette, colors: &Colors) -> Color32 {
 
 #[cfg(test)]
 mod tests {
-    use egui::Color32;
+    use egui::{
+        Color32, Event, Key, KeyboardShortcut, Modifiers, RawInput, Rect, ViewportCommand, pos2,
+        vec2,
+    };
 
-    use super::{HighlightCache, shell_quote};
+    use super::{HighlightCache, TerminalView, shell_quote};
+    use crate::terminal::tests::fake_terminal;
+
+    /// Runs one frame with the terminal focused-on-show and the given events.
+    fn frame(
+        ctx: &egui::Context,
+        term: &mut crate::Terminal,
+        events: Vec<Event>,
+        sc: KeyboardShortcut,
+    ) -> Vec<ViewportCommand> {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            TerminalView::new(term).paste_shortcut(Some(sc)).show(ui);
+        });
+        out.textures_delta.clear();
+        out.viewport_output.values().flat_map(|v| v.commands.clone()).collect()
+    }
+
+    #[test]
+    fn paste_shortcut_requests_the_clipboard_instead_of_sending_the_key() {
+        let (mut term, _tx, written) = fake_terminal();
+        let ctx = egui::Context::default();
+        let sc = KeyboardShortcut::new(Modifiers::SHIFT, Key::Insert);
+        // First frame takes focus; the second delivers Shift+Insert.
+        frame(&ctx, &mut term, Vec::new(), sc);
+        let key = Event::Key {
+            key: Key::Insert,
+            physical_key: Some(Key::Insert),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::SHIFT,
+        };
+        let cmds = frame(&ctx, &mut term, vec![key], sc);
+        assert!(cmds.contains(&ViewportCommand::RequestPaste), "paste not requested: {cmds:?}");
+        assert!(written.lock().unwrap().is_empty(), "key leaked to the session");
+        // The clipboard arrives as a Paste event and is typed in.
+        frame(&ctx, &mut term, vec![Event::Paste("hello".into())], sc);
+        assert_eq!(written.lock().unwrap().as_slice(), b"hello");
+    }
 
     #[test]
     fn plain_paths_are_left_alone() {

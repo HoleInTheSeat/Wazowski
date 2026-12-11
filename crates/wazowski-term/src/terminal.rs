@@ -379,7 +379,7 @@ fn percent_decode(s: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -401,7 +401,7 @@ mod tests {
         }
     }
 
-    fn fake_terminal() -> (Terminal, Sender<BackendEvent>, Arc<Mutex<Vec<u8>>>) {
+    pub(crate) fn fake_terminal() -> (Terminal, Sender<BackendEvent>, Arc<Mutex<Vec<u8>>>) {
         let written = Arc::new(Mutex::new(Vec::new()));
         let (tx, rx) = mpsc::channel();
         let term = Terminal::new(Box::new(FakeBackend(written.clone())), rx, TermSize::default());
