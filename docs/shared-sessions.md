@@ -82,6 +82,12 @@ Each change you make is recorded as its own descriptive git commit (e.g.
 push, the confirmation dialog has a collapsible **preview** listing exactly which
 changes will go out — click to expand it, so nothing is pushed sight-unseen.
 
+Changes you undo before pushing don't pile up: if an edit puts the files back
+exactly as they were — on the remote, or at an earlier unpushed change — the
+commits in between are dropped. Toggling a setting on and back off, or creating
+a session and deleting it again, leaves nothing to push; a real change made in
+between keeps its commit.
+
 For **folder** sources there's nothing to push: writes go straight to the shared
 directory, and **Sync now** just re-reads it.
 

@@ -100,10 +100,53 @@ impl GitRepo {
         let argv: Vec<&str> = args.iter().map(String::as_str).collect();
         // Commit; a no-op commit returns non-zero, which is fine.
         let committed = self.git(&argv);
-        if committed.is_err() && !self.is_clean()? {
+        let made_commit = committed.is_ok();
+        if !made_commit && !self.is_clean()? {
             committed.context("git commit failed")?;
         }
+        if made_commit {
+            self.drop_undone_commits();
+        }
         Ok(())
+    }
+
+    /// If this commit put the files back exactly as they were at an earlier
+    /// unpushed commit — or as on the remote — the commits since then cancel out
+    /// (e.g. a setting toggled on and back off, or a session created then
+    /// deleted), so drop them rather than push changes that net to nothing.
+    /// Only exact matches collapse, so no real change can be lost. Best-effort:
+    /// any git failure just leaves the commits as they are.
+    fn drop_undone_commits(&self) {
+        let Some(head_tree) = self.git_output(&["rev-parse", "HEAD^{tree}"]) else { return };
+        // Earlier states this commit could be returning to, newest first: the
+        // other unpushed commits, then the remote's tip. Before the first push
+        // everything is unpushed (capped, to bound the scan).
+        let mut candidates = Vec::new();
+        if self.has_upstream() {
+            if let Some(out) = self.git_output(&["log", "--format=%H %T", "@{u}..HEAD~1"]) {
+                candidates.extend(out.lines().map(str::to_owned));
+            }
+            if let Some(out) = self.git_output(&["log", "-1", "--format=%H %T", "@{u}"]) {
+                candidates.extend(out.lines().map(str::to_owned));
+            }
+        } else if let Some(out) = self.git_output(&["log", "-n", "200", "--format=%H %T", "HEAD~1"]) {
+            candidates.extend(out.lines().map(str::to_owned));
+        }
+        let target = candidates.iter().find_map(|line| {
+            let (commit, tree) = line.split_once(' ')?;
+            (tree == head_tree).then_some(commit)
+        });
+        if let Some(commit) = target {
+            // Same tree, so the index and working files already match it.
+            let _ = self.git(&["reset", "--soft", commit]);
+        }
+    }
+
+    /// Runs a git command in the clone and returns its trimmed stdout, or `None`
+    /// if it fails.
+    fn git_output(&self, args: &[&str]) -> Option<String> {
+        let out = self.command(Some(&self.work_dir)).args(args).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
     }
 
     /// The `-c user.name=…`/`-c user.email=…` arguments to attribute the commit.

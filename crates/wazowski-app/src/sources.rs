@@ -990,6 +990,48 @@ mod tests {
         assert_eq!(b.store().all().len(), 1, "pushed session should sync via git");
     }
 
+    // A change that's undone before pushing leaves nothing to push: the commits
+    // that net to no change are dropped, while real changes keep theirs.
+    #[test]
+    #[ignore = "requires the git binary"]
+    fn undone_changes_leave_nothing_to_push() {
+        use std::process::Command;
+        let dir = tempdir().unwrap();
+        let remote = dir.path().join("remote.git");
+        assert!(
+            Command::new("git").args(["init", "--bare", "-b", "main"]).arg(&remote).status().unwrap().success()
+        );
+        let url = remote.to_string_lossy().into_owned();
+        let mut a = SharedSource::open(git_def("g1", &url), &dir.path().join("cache"), None);
+        a.create().unwrap();
+        let web = Session::new("web", "example.com", "root");
+        a.upsert(web.clone()).unwrap();
+        a.push().unwrap();
+        assert!(!a.has_pending());
+
+        // Toggle a setting on and back off: nothing left to push.
+        let mut on = web.clone();
+        on.sftp_auto_refresh = true;
+        a.upsert(on).unwrap();
+        assert!(a.has_pending(), "the toggle alone is a real change");
+        a.upsert(web.clone()).unwrap();
+        assert!(!a.has_pending(), "on then off nets to nothing: {:?}", a.pending_commits());
+
+        // Create a session then delete it: nothing left to push.
+        let tmp = Session::new("tmp", "tmp.example.com", "root");
+        a.upsert(tmp.clone()).unwrap();
+        a.remove(&tmp.id).unwrap();
+        assert!(!a.has_pending(), "create then delete nets to nothing: {:?}", a.pending_commits());
+
+        // A real change, then a toggle undone on top of it: only the real change.
+        a.upsert(Session::new("db", "db.example.com", "root")).unwrap();
+        let mut on = web.clone();
+        on.sftp_auto_refresh = true;
+        a.upsert(on).unwrap();
+        a.upsert(web).unwrap();
+        assert_eq!(a.pending_commits(), vec!["Session created: db".to_owned()]);
+    }
+
     // The payoff of the tree format: independent edits from two clones of one repo
     // (different session files) merge cleanly. A push that's behind the shared
     // branch rebases and integrates instead of being rejected as non-fast-forward.
