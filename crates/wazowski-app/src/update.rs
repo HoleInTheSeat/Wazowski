@@ -426,8 +426,6 @@ fn install_rpm(release: &Release) -> Result<()> {
     }
 }
 
-/// The absolute path of an executable named `name` on `PATH`, if any.
-#[cfg(target_os = "linux")]
 /// Whether the `wazowski` RPM package owns `exe` (so rpm/dnf can upgrade it).
 #[cfg(target_os = "linux")]
 fn rpm_owns(exe: &std::path::Path) -> bool {
@@ -439,8 +437,6 @@ fn rpm_owns(exe: &std::path::Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Whether an executable named `name` is on `PATH`.
-#[cfg(target_os = "linux")]
 /// Relaunches the (now-updated) app and exits this process.
 pub fn relaunch(kind: &InstallKind) -> ! {
     if let Some(exe) = kind.launch_target() {
