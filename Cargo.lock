@@ -7222,7 +7222,7 @@ dependencies = [
 
 [[package]]
 name = "wazowski-app"
-version = "2.12.1"
+version = "2.13.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -7254,7 +7254,7 @@ dependencies = [
 
 [[package]]
 name = "wazowski-core"
-version = "2.12.1"
+version = "2.13.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -7273,7 +7273,7 @@ dependencies = [
 
 [[package]]
 name = "wazowski-remote"
-version = "2.12.1"
+version = "2.13.0"
 dependencies = [
  "anyhow",
  "ironrdp",
@@ -7287,7 +7287,7 @@ dependencies = [
 
 [[package]]
 name = "wazowski-servers"
-version = "2.12.1"
+version = "2.13.0"
 dependencies = [
  "anyhow",
  "async-tftp",
@@ -7309,7 +7309,7 @@ dependencies = [
 
 [[package]]
 name = "wazowski-ssh"
-version = "2.12.1"
+version = "2.13.0"
 dependencies = [
  "anyhow",
  "dirs",
@@ -7328,7 +7328,7 @@ dependencies = [
 
 [[package]]
 name = "wazowski-term"
-version = "2.12.1"
+version = "2.13.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
