@@ -783,10 +783,12 @@ enum Dialog {
     ConfirmMacro { index: usize, target: MacroTarget },
     /// Warn that exporting macros writes plain, unencrypted text before saving.
     ConfirmExportMacros,
-    /// Create a macro folder under `parent` ("" = root) with the entered name.
-    MacroFolder { parent: String, name: String, error: Option<String> },
-    /// Rename the macro folder at `path` to the entered name.
-    RenameMacroFolder { path: String, name: String, error: Option<String> },
+    /// Create a macro folder under `parent` ("" = root) with the entered name
+    /// and optional icon/color/description.
+    MacroFolder { parent: String, name: String, look: crate::macros::FolderLook, error: Option<String> },
+    /// Edit the macro folder at `path`: rename it in place and/or change its
+    /// icon/color/description.
+    EditMacroFolder { path: String, name: String, look: crate::macros::FolderLook, error: Option<String> },
     /// Program info and links.
     About,
     /// Prompt for a username/password at connect time.
@@ -5964,7 +5966,7 @@ impl App {
                 macro_row_ui(ui, &rows[ri], &mut act);
             }
             for (seg, child) in root.sorted_children() {
-                render_macro_folder(ui, seg, seg, child, &rows, &needle, &mut act);
+                render_macro_folder(ui, &self.macros, seg, seg, child, &rows, &needle, &mut act);
             }
             // Right-click the blank area below the list for New macro / New folder.
             // `interact` (not an allocation) so it doesn't affect the pane's width.
@@ -6035,11 +6037,17 @@ impl App {
                 self.save_macros();
             }
             Some(MacroAct::NewFolder(parent)) => {
-                self.dialog = Dialog::MacroFolder { parent, name: String::new(), error: None };
+                self.dialog = Dialog::MacroFolder {
+                    parent,
+                    name: String::new(),
+                    look: Default::default(),
+                    error: None,
+                };
             }
-            Some(MacroAct::RenameFolder(path)) => {
-                let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
-                self.dialog = Dialog::RenameMacroFolder { path, name, error: None };
+            Some(MacroAct::EditFolder(path)) => {
+                let name = dialogs::split_folder(&path).1.to_owned();
+                let look = self.macros.folder_look(&path).cloned().unwrap_or_default();
+                self.dialog = Dialog::EditMacroFolder { path, name, look, error: None };
             }
             Some(MacroAct::DeleteFolder(path)) => {
                 self.macros.remove_folder(&path);
@@ -6059,12 +6067,19 @@ impl App {
             return;
         };
         match MacroStore::import_from(&path) {
-            Ok((mut imported, folders)) => {
-                let n = imported.len();
-                self.macros.macros.append(&mut imported);
+            Ok(mut imported) => {
+                let n = imported.macros.len();
+                self.macros.macros.append(&mut imported.macros);
                 // Bring in empty folders too, so the structure round-trips.
-                for f in &folders {
+                for f in &imported.folders {
                     self.macros.add_folder(f);
+                }
+                // Folder icons/colors/descriptions, without overwriting ones the
+                // user already set on a same-named folder.
+                for (path, look) in imported.folder_looks {
+                    if self.macros.folder_look(&path).is_none() {
+                        self.macros.set_folder_look(&path, look);
+                    }
                 }
                 self.save_macros();
                 self.dialog = Dialog::Notice {
@@ -9663,7 +9678,7 @@ impl App {
             Dialog::ConfirmMacro { .. } => self.show_confirm_macro(ctx),
             Dialog::ConfirmExportMacros => self.show_confirm_export_macros(ctx),
             Dialog::MacroFolder { .. } => self.show_macro_folder(ctx),
-            Dialog::RenameMacroFolder { .. } => self.show_rename_macro_folder(ctx),
+            Dialog::EditMacroFolder { .. } => self.show_edit_macro_folder(ctx),
             Dialog::About => self.show_about(ctx),
             Dialog::ConnectCreds(_) => self.show_connect_creds(ctx),
             Dialog::BulkStyle { .. } => self.show_bulk_style(ctx),
@@ -10331,14 +10346,21 @@ impl App {
 
     /// New macro folder (or subfolder) dialog.
     fn show_macro_folder(&mut self, ctx: &egui::Context) {
-        let Dialog::MacroFolder { parent, name, error } = &mut self.dialog else { return };
+        let Dialog::MacroFolder { parent, name, look, error } = &mut self.dialog else { return };
         let title = if parent.is_empty() {
             "New folder".to_owned()
         } else {
             format!("New subfolder in “{parent}”")
         };
         let choice = dialogs::name_prompt(
-            ctx, "macro-new-folder", title, "Folder name:", name, error.as_deref(), |_| {}, "Create",
+            ctx,
+            "macro-new-folder",
+            title,
+            "Folder name:",
+            name,
+            error.as_deref(),
+            |ui| folder_extras(ui, "macro-new-folder-look", &mut look.icon, &mut look.color, &mut look.description),
+            "Create",
         );
         match choice {
             Choice::Open => return,
@@ -10350,7 +10372,10 @@ impl App {
                 }
                 Ok(n) => {
                     let full = dialogs::join_folder(parent, n);
+                    let mut look = look.clone();
+                    look.description = look.description.trim().to_owned();
                     self.macros.add_folder(&full);
+                    self.macros.set_folder_look(&full, look);
                     self.save_macros();
                 }
             },
@@ -10358,11 +10383,18 @@ impl App {
         self.dialog = Dialog::None;
     }
 
-    /// Rename a macro folder dialog.
-    fn show_rename_macro_folder(&mut self, ctx: &egui::Context) {
-        let Dialog::RenameMacroFolder { path, name, error } = &mut self.dialog else { return };
+    /// Edit a macro folder: rename in place, icon, color, description.
+    fn show_edit_macro_folder(&mut self, ctx: &egui::Context) {
+        let Dialog::EditMacroFolder { path, name, look, error } = &mut self.dialog else { return };
         let choice = dialogs::name_prompt(
-            ctx, "macro-rename-folder", "Rename folder", "Folder name:", name, error.as_deref(), |_| {}, "Rename",
+            ctx,
+            "macro-edit-folder",
+            "Edit folder",
+            "Name:",
+            name,
+            error.as_deref(),
+            |ui| folder_extras(ui, "macro-edit-folder-look", &mut look.icon, &mut look.color, &mut look.description),
+            "Save",
         );
         match choice {
             Choice::Open => return,
@@ -10373,9 +10405,12 @@ impl App {
                     return;
                 }
                 Ok(n) => {
-                    let (parent, _) = dialogs::split_folder(path);
-                    let (path, new_full) = (path.clone(), dialogs::join_folder(parent, n));
-                    self.macros.rename_folder(&path, &new_full);
+                    // Renaming keeps the folder in place; moving is drag/Move to.
+                    let new = dialogs::join_folder(dialogs::split_folder(path).0, n);
+                    let (path, mut look) = (path.clone(), look.clone());
+                    look.description = look.description.trim().to_owned();
+                    self.macros.rename_folder(&path, &new);
+                    self.macros.set_folder_look(&new, look);
                     self.save_macros();
                 }
             },
@@ -14276,8 +14311,8 @@ enum MacroAct {
     MoveTo(usize, String),
     /// Open the new-folder dialog under this parent ("" = root).
     NewFolder(String),
-    /// Open the rename dialog for this folder path.
-    RenameFolder(String),
+    /// Open the edit dialog (rename, icon, color, description) for this folder.
+    EditFolder(String),
     /// Delete this folder (its macros move to root).
     DeleteFolder(String),
 }
@@ -14343,8 +14378,10 @@ fn macro_row_ui(ui: &mut egui::Ui, row: &MacroRow, act: &mut Option<MacroAct>) {
 
 /// Renders a macro folder (collapsible; double-click the name to toggle), its
 /// macros and subfolders, and its drop target / right-click menu.
+#[allow(clippy::too_many_arguments)]
 fn render_macro_folder(
     ui: &mut egui::Ui,
+    store: &MacroStore,
     segment: &str,
     full: &str,
     node: &MacroNode,
@@ -14352,7 +14389,12 @@ fn render_macro_folder(
     filter: &str,
     act: &mut Option<MacroAct>,
 ) {
-    let text = RichText::new(format!("{} {segment}", icons::FOLDER));
+    let look = store.folder_look(full);
+    let icon = look.map(|l| l.icon.as_str()).filter(|i| !i.is_empty()).unwrap_or(icons::FOLDER);
+    let mut text = RichText::new(format!("{icon} {segment}"));
+    if let Some([r, g, b]) = look.and_then(|l| l.color) {
+        text = text.color(Color32::from_rgb(r, g, b));
+    }
     let id = egui::Id::unique(("macro-folder", full));
     let (_, header) = folder_header(
         ui,
@@ -14366,10 +14408,14 @@ fn render_macro_folder(
             }
             for (seg, child) in node.sorted_children() {
                 let child_full = format!("{full}/{seg}");
-                render_macro_folder(ui, seg, &child_full, child, rows, filter, act);
+                render_macro_folder(ui, store, seg, &child_full, child, rows, filter, act);
             }
         },
     );
+    // Hover tooltip: the folder's description.
+    if let Some(desc) = look.map(|l| l.description.as_str()).filter(|d| !d.is_empty()) {
+        delayed_tooltip_lazy(ui, &header, || desc.to_owned());
+    }
     // Dropping a macro onto the folder moves it here.
     if let Some(payload) = header.dnd_release_payload::<MacroDrag>() {
         *act = Some(MacroAct::MoveTo(payload.0, full.to_owned()));
@@ -14383,8 +14429,8 @@ fn render_macro_folder(
             *act = Some(MacroAct::NewFolder(full.to_owned()));
             ui.close();
         }
-        if ui.button("Rename…").clicked() {
-            *act = Some(MacroAct::RenameFolder(full.to_owned()));
+        if ui.button("Edit…").clicked() {
+            *act = Some(MacroAct::EditFolder(full.to_owned()));
             ui.close();
         }
         if ui.button("Delete folder").clicked() {

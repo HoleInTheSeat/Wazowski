@@ -6,6 +6,7 @@
 //! driven frame by frame by the app via a run-state machine; this module
 //! provides the data model plus the key-chord-to-bytes translation.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -92,20 +93,52 @@ pub struct Macro {
     pub shortcut: Option<String>,
 }
 
+/// A macro folder's optional icon, color and hover description (like a
+/// session folder's).
+#[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
+pub struct FolderLook {
+    /// Custom icon glyph; empty means the default folder icon.
+    #[serde(default)]
+    pub icon: String,
+    /// Custom RGB tint; `None` means the theme's default text color.
+    #[serde(default)]
+    pub color: Option<[u8; 3]>,
+    /// Shown as the folder's hover tooltip; empty means none.
+    #[serde(default)]
+    pub description: String,
+}
+
+impl FolderLook {
+    fn is_empty(&self) -> bool {
+        self.icon.is_empty() && self.color.is_none() && self.description.is_empty()
+    }
+}
+
 /// Persisted list of macros (`macros.toml`).
 #[derive(Default, Serialize, Deserialize)]
 struct MacrosFile {
     /// Explicit folders, so empty ones persist (macros also imply their folders).
     #[serde(default)]
     folders: Vec<String>,
+    /// Per-folder icon/color/description, keyed by folder path.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    folder_looks: BTreeMap<String, FolderLook>,
     #[serde(default, rename = "macro")]
     macros: Vec<Macro>,
+}
+
+/// What a macros file holds, for importing.
+pub struct MacrosImport {
+    pub macros: Vec<Macro>,
+    pub folders: Vec<String>,
+    pub folder_looks: BTreeMap<String, FolderLook>,
 }
 
 pub struct MacroStore {
     path: Option<PathBuf>,
     pub macros: Vec<Macro>,
     folders: Vec<String>,
+    folder_looks: BTreeMap<String, FolderLook>,
 }
 
 impl MacroStore {
@@ -116,20 +149,44 @@ impl MacroStore {
     }
 
     pub fn load(path: PathBuf) -> Result<Self> {
-        let (macros, folders) = match fs::read_to_string(&path) {
-            Ok(text) => {
-                let file: MacrosFile = toml::from_str(&text)
-                    .with_context(|| format!("could not parse {}", path.display()))?;
-                (file.macros, file.folders)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), Vec::new()),
+        let file = match fs::read_to_string(&path) {
+            Ok(text) => toml::from_str::<MacrosFile>(&text)
+                .with_context(|| format!("could not parse {}", path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => MacrosFile::default(),
             Err(e) => return Err(e).with_context(|| format!("could not read {}", path.display())),
         };
-        Ok(Self { path: Some(path), macros, folders })
+        Ok(Self {
+            path: Some(path),
+            macros: file.macros,
+            folders: file.folders,
+            folder_looks: file.folder_looks,
+        })
     }
 
     pub fn empty() -> Self {
-        Self { path: None, macros: Vec::new(), folders: Vec::new() }
+        Self { path: None, macros: Vec::new(), folders: Vec::new(), folder_looks: BTreeMap::new() }
+    }
+
+    fn to_file(&self) -> MacrosFile {
+        MacrosFile {
+            folders: self.folders.clone(),
+            folder_looks: self.folder_looks.clone(),
+            macros: self.macros.clone(),
+        }
+    }
+
+    /// A folder's icon/color/description, if any were set.
+    pub fn folder_look(&self, path: &str) -> Option<&FolderLook> {
+        self.folder_looks.get(path)
+    }
+
+    /// Sets (or, when blank, clears) a folder's icon/color/description.
+    pub fn set_folder_look(&mut self, path: &str, look: FolderLook) {
+        if look.is_empty() {
+            self.folder_looks.remove(path);
+        } else {
+            self.folder_looks.insert(path.to_owned(), look);
+        }
     }
 
     pub fn save(&self) -> Result<()> {
@@ -137,7 +194,7 @@ impl MacroStore {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let file = MacrosFile { folders: self.folders.clone(), macros: self.macros.clone() };
+        let file = self.to_file();
         let text = toml::to_string_pretty(&file).context("could not serialize macros")?;
         fs::write(path, text).with_context(|| format!("could not write {}", path.display()))
     }
@@ -158,6 +215,7 @@ impl MacroStore {
     /// Removes a folder and all its subfolders, moving affected macros to root.
     pub fn remove_folder(&mut self, name: &str) {
         folders::remove(&mut self.folders, name);
+        self.folder_looks.retain(|f, _| !folders::is_within(f, name));
         for m in &mut self.macros {
             if folders::is_within(&m.folder, name) {
                 m.folder.clear();
@@ -173,6 +231,11 @@ impl MacroStore {
                 m.folder = updated;
             }
         }
+        let looks = std::mem::take(&mut self.folder_looks);
+        self.folder_looks = looks
+            .into_iter()
+            .map(|(path, look)| (folders::repath(&path, old, new).unwrap_or(path), look))
+            .collect();
     }
 
     /// Moves the macro at `index` to `folder` (empty string for the root).
@@ -185,7 +248,7 @@ impl MacroStore {
     /// Writes all macros to `path` as a standalone macros file (plain TOML). The
     /// steps are stored verbatim, so the file is not encrypted.
     pub fn export_to(&self, path: &std::path::Path) -> Result<()> {
-        let file = MacrosFile { folders: self.folders.clone(), macros: self.macros.clone() };
+        let file = self.to_file();
         let text = toml::to_string_pretty(&file).context("could not serialize macros")?;
         fs::write(path, text).with_context(|| format!("could not write {}", path.display()))
     }
@@ -193,12 +256,12 @@ impl MacroStore {
     /// Reads macros and folders from a standalone macros file at `path` (does not
     /// modify the store — the caller decides how to merge them in). The folder
     /// list carries empty folders that no macro implies.
-    pub fn import_from(path: &std::path::Path) -> Result<(Vec<Macro>, Vec<String>)> {
+    pub fn import_from(path: &std::path::Path) -> Result<MacrosImport> {
         let text = fs::read_to_string(path)
             .with_context(|| format!("could not read {}", path.display()))?;
         let file: MacrosFile = toml::from_str(&text)
             .with_context(|| format!("could not parse {}", path.display()))?;
-        Ok((file.macros, file.folders))
+        Ok(MacrosImport { macros: file.macros, folders: file.folders, folder_looks: file.folder_looks })
     }
 }
 
@@ -300,10 +363,33 @@ mod tests {
             folder: String::new(),
             shortcut: None,
         };
-        let file = MacrosFile { folders: Vec::new(), macros: vec![m] };
+        let mut looks = BTreeMap::new();
+        let look = FolderLook { icon: "🔧".into(), color: Some([1, 2, 3]), description: "d".into() };
+        looks.insert("Ops/Core".to_owned(), look.clone());
+        let file = MacrosFile { folders: vec!["Ops/Core".into()], folder_looks: looks, macros: vec![m] };
         let text = toml::to_string_pretty(&file).unwrap();
         let back: MacrosFile = toml::from_str(&text).unwrap();
         assert_eq!(back.macros.len(), 1);
         assert_eq!(back.macros[0].steps.len(), 4);
+        assert_eq!(back.folder_looks.get("Ops/Core"), Some(&look));
+        // Older files without folder looks still load.
+        let old: MacrosFile = toml::from_str("folders = [\"a\"]\n").unwrap();
+        assert!(old.folder_looks.is_empty());
+    }
+
+    #[test]
+    fn folder_looks_follow_renames_and_deletes() {
+        let mut store = MacroStore::empty();
+        store.add_folder("a/b");
+        store.set_folder_look("a/b", FolderLook { icon: "x".into(), ..Default::default() });
+        store.rename_folder("a", "z");
+        assert!(store.folder_look("a/b").is_none());
+        assert_eq!(store.folder_look("z/b").map(|l| l.icon.as_str()), Some("x"));
+        store.remove_folder("z");
+        assert!(store.folder_look("z/b").is_none());
+        // A blank look clears the entry.
+        store.set_folder_look("q", FolderLook { icon: "y".into(), ..Default::default() });
+        store.set_folder_look("q", FolderLook::default());
+        assert!(store.folder_look("q").is_none());
     }
 }

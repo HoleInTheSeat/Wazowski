@@ -22,8 +22,9 @@ Open the **Macros** view (📜):
 Organize macros into **folders** (nestable), just like the session manager:
 
 - **New folder** (the folder button in the header) creates one at the root;
-  right-click a folder for **New subfolder…**, **Rename…** (names can't contain
-  `/`), and **Delete folder**
+  right-click a folder for **New subfolder…**, **Edit…** (rename it — names can't
+  contain `/` — and set an icon, color and hover description, like session
+  folders), and **Delete folder**
   (deleting a folder moves its macros back to the root — the macros aren't lost).
 - **Double-click** a folder name (or click its triangle) to expand/collapse it.
 - **Drag** a macro onto a folder to move it there; a macro's right-click menu has
@@ -33,7 +34,7 @@ Organize macros into **folders** (nestable), just like the session manager:
 
 The Macros header has **Import** and **Export** buttons:
 
-- **Export** saves all your macros (and folders) to a `.toml` file you choose.
+- **Export** saves all your macros (and folders, with their icons, colors and descriptions) to a `.toml` file you choose.
   It first warns that the file is **plain, unencrypted text** — every step's typed
   text is saved as-is — so check that no macro contains passwords or tokens before
   sharing it.
