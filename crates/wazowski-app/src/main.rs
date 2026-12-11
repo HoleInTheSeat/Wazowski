@@ -5,6 +5,7 @@ mod backup;
 mod conn_log;
 mod connect;
 mod dialogs;
+mod file_list;
 mod git;
 mod highlights;
 mod icons;

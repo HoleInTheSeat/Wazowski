@@ -33,8 +33,10 @@ useful for devices with a web admin page. The scheme (http/https) is set in
 ## SFTP file browser
 
 With an SSH tab active, the **Files** view (📁) browses that host over the *same*
-connection: navigate, **upload**, **download**, make folders, and delete.
-Auto-refresh can be remembered per session. (Shown in the SSH screenshot above.)
+connection: navigate, **upload**, **download**, make folders, duplicate and
+delete. Folders are listed first, then files A–Z. Double-clicking a file opens
+it locally; edits you save are flagged under **Opened files** so you can upload
+them back. Auto-refresh can be remembered per session. (Shown in the SSH screenshot above.)
 
 ## RDP (in-window)
 
@@ -59,6 +61,11 @@ RDP sessions render **inside a Wazowski tab** — no external client. (Built on
 With an RDP tab active, the **Files** view browses the host's `\\host\C$` share
 over SMB, using the session's credentials. (Uses `smbclient`, so Linux-only for
 now.)
+
+It shares its toolbar (⬆ parent, ⟳ refresh, 📤 upload, 📥 download, 📁 new
+folder), list (folders first, then A–Z) and right-click menu with the SFTP
+browser. Double-clicking a file downloads it; SFTP's open-locally/edit-watching
+and **Duplicate…** aren't available over SMB.
 
 ![Native RDP session with the remote-ops toolbar](images/rdp-session.png)
 

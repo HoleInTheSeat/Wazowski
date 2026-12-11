@@ -6,18 +6,12 @@
 use std::process::Command;
 use std::sync::{Arc, LazyLock};
 
-use egui::{Color32, Context, RichText};
-
-use crate::jobs::{Job, JobState};
+use egui::{Context, RichText};
 use regex::Regex;
 
-/// One entry in a share listing.
-#[derive(Clone)]
-struct SmbEntry {
-    name: String,
-    is_dir: bool,
-    size: u64,
-}
+use crate::dialogs::Choice;
+use crate::file_list::{self, Abilities, Entry, RowAct, Tool};
+use crate::jobs::{Job, JobState};
 
 /// Connection parameters (cloned into worker threads).
 #[derive(Clone)]
@@ -31,7 +25,7 @@ struct SmbConn {
 
 /// Result of a background smbclient job.
 enum Outcome {
-    Listed { path: String, entries: Vec<SmbEntry> },
+    Listed { path: String, entries: Vec<Entry> },
     /// A mutating action finished; re-list the current directory.
     Acted,
     /// A read-only action finished; nothing to refresh.
@@ -43,9 +37,8 @@ pub struct SmbBrowser {
     conn: SmbConn,
     /// Current directory within the share, backslash-separated; empty = root.
     cwd: String,
-    entries: Vec<SmbEntry>,
+    entries: Vec<Entry>,
     selected: Option<usize>,
-    status: String,
     error: Option<String>,
     job: Option<Job<Result<Outcome, String>>>,
     started: bool,
@@ -67,7 +60,6 @@ impl SmbBrowser {
             cwd: String::new(),
             entries: Vec::new(),
             selected: None,
-            status: String::new(),
             error: None,
             job: None,
             started: false,
@@ -98,14 +90,14 @@ impl SmbBrowser {
         let conn = self.conn.clone();
         // Wakes the UI when done, so nothing repaints while smbclient runs.
         self.job = Some(Job::spawn_waking(ctx, move || f(&conn)));
-        self.status = "Working…".into();
         self.error = None;
     }
 
     /// Lists `path` (backslash-separated, relative to the share root).
     fn list(&mut self, path: String, ctx: &Context) {
         self.spawn(ctx, move |conn| {
-            let entries = smb_list(conn, &path)?;
+            let mut entries = smb_list(conn, &path)?;
+            file_list::sort_entries(&mut entries);
             Ok(Outcome::Listed { path, entries })
         });
     }
@@ -116,7 +108,6 @@ impl SmbBrowser {
             JobState::Pending => {}
             JobState::Done(result) => {
                 self.job = None;
-                self.status.clear();
                 match result {
                     Ok(Outcome::Listed { path, entries }) => {
                         self.cwd = path;
@@ -133,7 +124,6 @@ impl SmbBrowser {
             }
             JobState::Lost => {
                 self.job = None;
-                self.status.clear();
                 self.error = Some("the operation did not complete".into());
             }
         }
@@ -148,121 +138,58 @@ impl SmbBrowser {
             self.list(String::new(), ctx);
         }
 
-        // Path breadcrumb + refresh.
-        ui.horizontal(|ui| {
-            if ui.add_enabled(!self.busy(), egui::Button::new("⟳")).on_hover_text("Refresh").clicked()
-            {
-                let cwd = self.cwd.clone();
-                self.list(cwd, ctx);
-            }
-            let up_enabled = !self.busy() && !self.cwd.is_empty();
-            if ui.add_enabled(up_enabled, egui::Button::new("⬆")).on_hover_text("Up").clicked() {
+        let selected_file = self.selected.and_then(|i| self.entries.get(i)).filter(|e| !e.is_dir);
+        let can_download = selected_file.is_some();
+        let selected_name = selected_file.map(|e| e.name.clone());
+        match file_list::toolbar(ui, self.busy(), !self.cwd.is_empty(), can_download) {
+            Some(Tool::Up) => {
                 let parent = parent_path(&self.cwd);
                 self.list(parent, ctx);
             }
-            if ui.add_enabled(!self.busy(), egui::Button::new("＋ Folder")).clicked() {
-                self.new_folder = Some(String::new());
+            Some(Tool::Refresh) => {
+                let cwd = self.cwd.clone();
+                self.list(cwd, ctx);
             }
-            if ui.add_enabled(!self.busy(), egui::Button::new("Upload…")).clicked() {
-                self.upload(ctx);
+            Some(Tool::Upload) => self.upload(ctx),
+            Some(Tool::Download) => {
+                if let Some(name) = selected_name {
+                    self.download(&name, ctx);
+                }
             }
-        });
+            Some(Tool::NewFolder) => self.new_folder = Some(String::new()),
+            None => {}
+        }
         ui.label(RichText::new(format!("\\{}", self.cwd)).monospace().weak());
 
         if let Some(name) = &mut self.new_folder {
-            let mut create = false;
-            let mut cancel = false;
-            ui.horizontal(|ui| {
-                ui.label("New folder:");
-                let r = ui.text_edit_singleline(name);
-                create = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                create |= ui.button("Create").clicked();
-                cancel = ui.button("Cancel").clicked();
-            });
-            if create {
-                let name = self.new_folder.take().unwrap_or_default();
-                if !name.trim().is_empty() {
-                    let cwd = self.cwd.clone();
-                    self.spawn(ctx, move |conn| {
-                        smb_run(conn, &format!("{}mkdir \"{}\"", cd_cmd(&cwd), name.trim()))?;
-                        Ok(Outcome::Acted)
-                    });
+            match file_list::inline_prompt(ui, "New folder:", name, "Create") {
+                Choice::Open => {}
+                Choice::Cancel => self.new_folder = None,
+                Choice::Ok => {
+                    let name = self.new_folder.take().unwrap_or_default();
+                    if !name.trim().is_empty() {
+                        let cwd = self.cwd.clone();
+                        self.spawn(ctx, move |conn| {
+                            smb_run(conn, &format!("{}mkdir \"{}\"", cd_cmd(&cwd), name.trim()))?;
+                            Ok(Outcome::Acted)
+                        });
+                    }
                 }
-            } else if cancel {
-                self.new_folder = None;
             }
         }
-
-        if self.busy() {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(&self.status);
-            });
-        }
-        if let Some(e) = &self.error {
-            crate::dialogs::error_label(ui, e);
-        }
+        file_list::error_line(ui, self.error.as_deref());
         ui.separator();
 
-        let mut action: Option<Act> = None;
-        let out = egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            // Directories first, then files, each alphabetical.
-            let mut order: Vec<usize> = (0..self.entries.len()).collect();
-            order.sort_by(|&a, &b| {
-                let (ea, eb) = (&self.entries[a], &self.entries[b]);
-                eb.is_dir
-                    .cmp(&ea.is_dir)
-                    .then_with(|| ea.name.to_lowercase().cmp(&eb.name.to_lowercase()))
-            });
-            for i in order {
-                let entry = &self.entries[i];
-                let icon = if entry.is_dir { "📁" } else { "📄" };
-                let label = if entry.is_dir {
-                    format!("{icon} {}", entry.name)
-                } else {
-                    format!("{icon} {}   {}", entry.name, human_size(entry.size))
-                };
-                let mut text = RichText::new(label);
-                if !self.highlight.is_empty() && entry.name.to_lowercase().contains(&self.highlight) {
-                    text = text.color(Color32::from_rgb(240, 210, 90));
-                }
-                let resp = ui.selectable_label(self.selected == Some(i), text);
-                if resp.clicked() {
-                    self.selected = Some(i);
-                }
-                if resp.double_clicked() {
-                    action = Some(if entry.is_dir {
-                        Act::Open(entry.name.clone())
-                    } else {
-                        Act::Download(entry.name.clone())
-                    });
-                }
-                resp.context_menu(|ui| {
-                    if !entry.is_dir && ui.button("Download…").clicked() {
-                        action = Some(Act::Download(entry.name.clone()));
-                        ui.close();
-                    }
-                    if entry.is_dir && ui.button("Open").clicked() {
-                        action = Some(Act::Open(entry.name.clone()));
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("Delete").clicked() {
-                        action = Some(Act::Delete(entry.name.clone(), entry.is_dir));
-                        ui.close();
-                    }
-                });
-            }
-        });
-
-        match action {
-            Some(Act::Open(name)) => {
+        let abilities = Abilities { open_files: false, duplicate: false };
+        let (act, width) =
+            file_list::entry_list(ui, &self.entries, &mut self.selected, &self.highlight, abilities);
+        match act {
+            Some(RowAct::Open(name)) => {
                 let path = join_path(&self.cwd, &name);
                 self.list(path, ctx);
             }
-            Some(Act::Download(name)) => self.download(&name, ctx),
-            Some(Act::Delete(name, is_dir)) => {
+            Some(RowAct::Download(name)) => self.download(&name, ctx),
+            Some(RowAct::Delete(name, is_dir)) => {
                 let cwd = self.cwd.clone();
                 self.spawn(ctx, move |conn| {
                     let verb = if is_dir { "rmdir" } else { "del" };
@@ -270,9 +197,10 @@ impl SmbBrowser {
                     Ok(Outcome::Acted)
                 });
             }
-            None => {}
+            // Not offered for SMB (no `abilities.duplicate`).
+            Some(RowAct::Duplicate(_)) | None => {}
         }
-        out.content_size.x
+        width
     }
 
     /// Downloads `name` from the current directory to a user-chosen path.
@@ -303,25 +231,6 @@ impl SmbBrowser {
             Ok(Outcome::Acted)
         });
     }
-}
-
-/// A row action applied after the listing is drawn.
-enum Act {
-    Open(String),
-    Download(String),
-    Delete(String, bool),
-}
-
-/// A compact human-readable byte size.
-fn human_size(n: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut size = n as f64;
-    let mut unit = 0;
-    while size >= 1024.0 && unit < UNITS.len() - 1 {
-        size /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 { format!("{n} B") } else { format!("{size:.1} {}", UNITS[unit]) }
 }
 
 /// `cd "\path"; ` prefix for a smbclient command sequence (empty cwd → root).
@@ -373,14 +282,14 @@ fn smb_run(conn: &SmbConn, commands: &str) -> Result<String, String> {
 }
 
 /// Lists a directory and parses smbclient's `ls` output.
-fn smb_list(conn: &SmbConn, cwd: &str) -> Result<Vec<SmbEntry>, String> {
+fn smb_list(conn: &SmbConn, cwd: &str) -> Result<Vec<Entry>, String> {
     let out = smb_run(conn, &format!("{}ls", cd_cmd(cwd)))?;
     Ok(parse_ls(&out))
 }
 
 /// Parses `smbclient` `ls` output lines into entries (skips `.`/`..` and the
 /// trailing "blocks available" summary).
-fn parse_ls(output: &str) -> Vec<SmbEntry> {
+fn parse_ls(output: &str) -> Vec<Entry> {
     // `  NAME   FLAGS   SIZE   Www Mmm dd hh:mm:ss yyyy`
     static RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^\s+(.+?)\s+([DAHSRN]+)\s+(\d+)\s+\w{3}\s+\w{3}\s+.+$").expect("valid regex")
@@ -394,7 +303,7 @@ fn parse_ls(output: &str) -> Vec<SmbEntry> {
         }
         let flags = &caps[2];
         let size = caps[3].parse().unwrap_or(0);
-        entries.push(SmbEntry { name, is_dir: flags.contains('D'), size });
+        entries.push(Entry { name, is_dir: flags.contains('D'), size });
     }
     entries
 }
