@@ -514,13 +514,16 @@ fn paint(
     // Highlight foreground overrides, one slot per visible cell (row-major).
     let mut highlight_fg: Vec<Option<Color32>> = Vec::new();
     if !highlights.is_empty() {
-        highlight_fg = vec![None; grid.rows * grid.cols];
+        highlight_fg = vec![None; grid.rows.saturating_mul(grid.cols).min(1 << 22)];
         for (ri, cols) in row_chars.iter().enumerate() {
             let text: String = cols.iter().map(|(_, c)| *c).collect();
             for &(start, len, color) in highlight_cache.spans(text, highlights) {
                 for (col, _) in cols.iter().skip(start).take(len) {
-                    if *col < grid.cols {
-                        highlight_fg[ri * grid.cols + col] = Some(color);
+                    if *col < grid.cols
+                        && let Some(i) = ri.checked_mul(grid.cols).and_then(|i| i.checked_add(*col))
+                        && let Some(slot) = highlight_fg.get_mut(i)
+                    {
+                        *slot = Some(color);
                     }
                 }
             }
@@ -545,8 +548,12 @@ fn paint(
         if flags.contains(Flags::INVERSE) {
             std::mem::swap(&mut fg, &mut bg);
         }
-        if row >= 0
-            && let Some(Some(color)) = highlight_fg.get(row as usize * grid.cols + col)
+        // Checked math: the slot index must never overflow, even for a degenerate
+        // grid (e.g. no font loaded yet, where the column count saturates).
+        if !highlight_fg.is_empty()
+            && let Ok(row) = usize::try_from(row)
+            && let Some(slot) = row.checked_mul(grid.cols).and_then(|i| i.checked_add(col))
+            && let Some(Some(color)) = highlight_fg.get(slot)
         {
             fg = *color;
         }
