@@ -25,6 +25,8 @@ release patched for the Marvin attack, RUSTSEC-2023-0071):
   takes. Same values — a type adaptation only.
 - `src/lib.rs`: `#![allow(deprecated)]`, since `rsa 0.10` renamed
   `RsaPrivateKey`/`RsaPublicKey` (the old names remain as aliases).
+- `Cargo.toml`: enables `rsa`'s `pkcs1v15` feature, which `rsa 0.10.0` final
+  added to gate the PKCS#1 v1.5 code picky uses.
 
 ## `winscard/`
 

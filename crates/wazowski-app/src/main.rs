@@ -7,6 +7,7 @@ mod connect;
 mod git;
 mod highlights;
 mod icons;
+mod jobs;
 mod keybinds;
 mod macros;
 mod network;

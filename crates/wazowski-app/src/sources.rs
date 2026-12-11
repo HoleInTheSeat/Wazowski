@@ -9,13 +9,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use wazowski_core::{Session, SessionStore, tree};
 
 use crate::git::{GitAuth, GitRepo};
+use crate::jobs::{Job, JobState};
 
 /// Whether a source is a shared file/folder or a git repo.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -336,7 +336,7 @@ pub struct SharedSource {
     /// A note about the last sync problem, for display.
     status: Option<String>,
     /// An in-flight background fetch, if any (its result applied by `poll_reload`).
-    refresh: Option<Receiver<Result<FetchOutcome, String>>>,
+    refresh: Option<Job<Result<FetchOutcome, String>>>,
 }
 
 impl SharedSource {
@@ -384,15 +384,10 @@ impl SharedSource {
             return;
         }
         let backend = Arc::clone(&self.backend);
-        let (tx, rx) = mpsc::channel();
         // A detached worker: it owns a clone of the Arc'd backend and reports the
-        // fetch result back. If the receiver is gone (source removed), the send
-        // just fails harmlessly.
-        std::thread::spawn(move || {
-            let result = backend.fetch().map_err(|e| format!("{e:#}"));
-            let _ = tx.send(result);
-        });
-        self.refresh = Some(rx);
+        // fetch result back. If the source is removed meanwhile, the result is
+        // simply dropped.
+        self.refresh = Some(Job::spawn(move || backend.fetch().map_err(|e| format!("{e:#}"))));
     }
 
     /// Whether a background refresh is currently in flight.
@@ -403,15 +398,15 @@ impl SharedSource {
     /// Applies a finished background refresh if one has landed. Returns `true`
     /// when state changed (so the caller can repaint). Cheap to call every frame.
     pub fn poll_reload(&mut self) -> bool {
-        let Some(rx) = &self.refresh else { return false };
-        match rx.try_recv() {
-            Ok(result) => {
+        let Some(job) = &self.refresh else { return false };
+        match job.check() {
+            JobState::Done(result) => {
                 self.refresh = None;
                 self.apply_fetch(result);
                 true
             }
-            Err(mpsc::TryRecvError::Empty) => false,
-            Err(mpsc::TryRecvError::Disconnected) => {
+            JobState::Pending => false,
+            JobState::Lost => {
                 self.refresh = None;
                 true
             }

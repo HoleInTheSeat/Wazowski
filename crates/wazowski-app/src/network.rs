@@ -11,14 +11,7 @@ use std::thread;
 use std::time::Duration;
 
 /// Stops a spawned helper (ping/ss) from flashing a console window on Windows.
-#[cfg(windows)]
-fn hide_window(cmd: &mut Command) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    cmd.creation_flags(CREATE_NO_WINDOW);
-}
-#[cfg(not(windows))]
-fn hide_window(_cmd: &mut Command) {}
+use wazowski_core::process::hide_console as hide_window;
 
 /// Well-known ports and their service labels, for the "common" scan and for
 /// naming open ports in results.
@@ -419,31 +412,6 @@ pub fn send_wol(mac: [u8; 6]) -> Result<(), String> {
 
 
 // ─── Web/API tools ──────────────────────────────────────────────────────────
-
-/// A one-shot background job whose single result is polled from the UI thread.
-pub struct Job<T> {
-    rx: Receiver<T>,
-}
-
-impl<T> Job<T> {
-    /// Returns the result once the job finishes, else `None`.
-    pub fn poll(&self) -> Option<T> {
-        self.rx.try_recv().ok()
-    }
-}
-
-/// Runs `f` on a worker thread; its return value is delivered to [`Job::poll`].
-pub fn spawn_job<T, F>(f: F) -> Job<T>
-where
-    T: Send + 'static,
-    F: FnOnce() -> T + Send + 'static,
-{
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = tx.send(f());
-    });
-    Job { rx }
-}
 
 /// An HTTP request issued by the API tool.
 pub struct HttpRequest {

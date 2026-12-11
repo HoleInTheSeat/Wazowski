@@ -4,11 +4,11 @@
 //! clients receive it. Operations run on worker threads and are polled per frame.
 
 use std::process::Command;
-use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, LazyLock};
-use std::thread;
 
 use egui::{Color32, Context, RichText};
+
+use crate::jobs::{Job, JobState};
 use regex::Regex;
 
 /// One entry in a share listing.
@@ -38,10 +38,6 @@ enum Outcome {
     Noop,
 }
 
-struct Job {
-    rx: Receiver<Result<Outcome, String>>,
-}
-
 /// SMB browser state for one RDP session.
 pub struct SmbBrowser {
     conn: SmbConn,
@@ -51,7 +47,7 @@ pub struct SmbBrowser {
     selected: Option<usize>,
     status: String,
     error: Option<String>,
-    job: Option<Job>,
+    job: Option<Job<Result<Outcome, String>>>,
     started: bool,
     new_folder: Option<String>,
     highlight: String,
@@ -99,17 +95,9 @@ impl SmbBrowser {
         ctx: &Context,
         f: impl FnOnce(&SmbConn) -> Result<Outcome, String> + Send + 'static,
     ) {
-        let (tx, rx) = std::sync::mpsc::channel();
         let conn = self.conn.clone();
-        let repaint = ctx.clone();
-        thread::Builder::new()
-            .name("wz-smb".into())
-            .spawn(move || {
-                let _ = tx.send(f(&conn));
-                repaint.request_repaint();
-            })
-            .expect("spawning a thread should not fail");
-        self.job = Some(Job { rx });
+        // Wakes the UI when done, so nothing repaints while smbclient runs.
+        self.job = Some(Job::spawn_waking(ctx, move || f(&conn)));
         self.status = "Working…".into();
         self.error = None;
     }
@@ -124,9 +112,9 @@ impl SmbBrowser {
 
     fn poll(&mut self, ctx: &Context) {
         let Some(job) = &self.job else { return };
-        match job.rx.try_recv() {
-            Err(TryRecvError::Empty) => ctx.request_repaint(),
-            Ok(result) => {
+        match job.check() {
+            JobState::Pending => {}
+            JobState::Done(result) => {
                 self.job = None;
                 self.status.clear();
                 match result {
@@ -143,9 +131,10 @@ impl SmbBrowser {
                     Err(e) => self.error = Some(e),
                 }
             }
-            Err(TryRecvError::Disconnected) => {
+            JobState::Lost => {
                 self.job = None;
                 self.status.clear();
+                self.error = Some("the operation did not complete".into());
             }
         }
     }
@@ -365,11 +354,7 @@ fn smb_run(conn: &SmbConn, commands: &str) -> Result<String, String> {
     }
     cmd.arg("-c").arg(commands);
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
+    wazowski_core::process::hide_console(&mut cmd);
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Could not run smbclient (is Samba's client installed?): {e}"))?;

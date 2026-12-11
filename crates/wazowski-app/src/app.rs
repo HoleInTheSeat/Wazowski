@@ -29,6 +29,7 @@ use crate::highlights::{HighlightStore, HighlightRule};
 use crate::icons;
 use crate::keybinds::{Action, Keymap, format_shortcut, parse_shortcut};
 use crate::macros::{Macro, MacroStore, Step, chord_to_bytes};
+use crate::jobs;
 use crate::network::{self, HostHit, LocalPort, PortHit, ScanHandle};
 use crate::panes::{Home, PaneAction, Panes, SplitDir, SwapTarget};
 use crate::remote_view::{RemoteKind, RemoteTab};
@@ -129,7 +130,7 @@ struct WebToolsState {
     // JSON/jq puller.
     json_url: String,
     json_filter: String,
-    json_job: Option<network::Job<Result<String, String>>>,
+    json_job: Option<jobs::Job<Result<String, String>>>,
     json_raw: String,
     json_output: String,
     json_error: Option<String>,
@@ -141,7 +142,7 @@ struct WebToolsState {
     api_url: String,
     api_headers: String,
     api_body: String,
-    api_job: Option<network::Job<Result<network::HttpResponse, String>>>,
+    api_job: Option<jobs::Job<Result<network::HttpResponse, String>>>,
     api_response: Option<network::HttpResponse>,
     api_error: Option<String>,
     /// Optional vault entry id whose token is sent as `Authorization: Bearer`.
@@ -150,7 +151,7 @@ struct WebToolsState {
     // IP address viewer.
     ip_info: Option<network::IpInfo>,
     public_ip: Option<String>,
-    public_ip_job: Option<network::Job<Result<String, String>>>,
+    public_ip_job: Option<jobs::Job<Result<String, String>>>,
 }
 
 /// HTTP method for the API tool.
@@ -557,20 +558,7 @@ fn default_server_config(kind: ServerKind) -> ServerConfig {
 const SERVER_KINDS: [ServerKind; 4] =
     [ServerKind::Http, ServerKind::Tftp, ServerKind::Sftp, ServerKind::Iperf];
 
-/// Whether an executable named `name` is on the PATH.
-fn has_bin(name: &str) -> bool {
-    let Ok(path) = std::env::var("PATH") else { return false };
-    for dir in std::env::split_paths(&path) {
-        if dir.join(name).is_file() {
-            return true;
-        }
-        #[cfg(windows)]
-        if dir.join(format!("{name}.exe")).is_file() {
-            return true;
-        }
-    }
-    false
-}
+use wazowski_core::process::on_path as has_bin;
 
 /// Whether this binary already has the `cap_net_bind_service` capability (Linux).
 #[cfg(target_os = "linux")]
@@ -1266,11 +1254,11 @@ struct CredentialPrompt {
 
 /// In-flight remote-tmux prefix query for a detach: the target tab id, the job,
 /// and the session to attach once the detach lands (`Some` for a switch).
-type TmuxDetachJob = (u64, network::Job<Result<ExecOutput, String>>, Option<String>);
+type TmuxDetachJob = (u64, jobs::Job<Result<ExecOutput, String>>, Option<String>);
 
 /// In-flight prefix query for a pending prefix chord: the target tab id, the key
 /// to send after the prefix, and the query job.
-type TmuxChordJob = (u64, u8, network::Job<Result<ExecOutput, String>>);
+type TmuxChordJob = (u64, u8, jobs::Job<Result<ExecOutput, String>>);
 
 /// A `tmux attach` deferred until a switch's detach has been *confirmed* — so
 /// the command can never land in a session you were only observing.
@@ -1301,9 +1289,9 @@ pub struct App {
     /// How this build was installed (fixed at startup; drives the updater).
     install_kind: crate::update::InstallKind,
     /// An in-flight "check for updates" worker, if any.
-    update_check: Option<crate::update::CheckHandle>,
+    update_check: Option<jobs::Job<crate::update::CheckOutcome>>,
     /// An in-flight download+install worker, if any.
-    update_apply: Option<crate::update::ApplyHandle>,
+    update_apply: Option<jobs::Job<crate::update::ApplyOutcome>>,
     /// A newer release found by a check (for the menu's "update available" hint).
     update_available: Option<crate::update::Release>,
     /// Whether the in-flight `update_check` is the quiet startup one — the only
@@ -1379,7 +1367,7 @@ pub struct App {
     serial_ports_at: std::time::Instant,
     /// In-flight serial device scan (a udev/sysfs or registry walk — kept off
     /// the UI thread).
-    serial_ports_job: Option<network::Job<Vec<SerialDevice>>>,
+    serial_ports_job: Option<jobs::Job<Vec<SerialDevice>>>,
     /// Whether the dark theme is active (the default).
     dark_mode: bool,
     /// Terminal highlight rules (regex → color).
@@ -1443,7 +1431,7 @@ pub struct App {
     tmux_version: Option<Option<String>>,
     /// In-flight local tmux detect+list job: `(version if it was detected,
     /// session list or error)`. Runs off the UI thread (`tmux` is a process).
-    tmux_local_job: Option<network::Job<TmuxLocalResult>>,
+    tmux_local_job: Option<jobs::Job<TmuxLocalResult>>,
     /// A refresh was asked for while a job was running (e.g. right after a
     /// rename/kill): start another when it lands, so the list isn't stale.
     tmux_local_again: bool,
@@ -1459,9 +1447,9 @@ pub struct App {
     /// The host of the active SSH tab, shown as the Remote folder's subheading.
     tmux_remote_host: Option<String>,
     /// In-flight remote `list-sessions` job.
-    tmux_remote_job: Option<network::Job<Result<Vec<TmuxSession>, String>>>,
+    tmux_remote_job: Option<jobs::Job<Result<Vec<TmuxSession>, String>>>,
     /// In-flight remote action (kill/rename/new) job; its error is surfaced.
-    tmux_remote_action: Option<network::Job<Result<(), String>>>,
+    tmux_remote_action: Option<jobs::Job<Result<(), String>>>,
     /// In-flight query of the remote tmux prefix key for a pending detach, with
     /// the target tab id. On completion the prefix + `d` keystroke is sent so
     /// only this client detaches. The trailing `Option<String>` is the session
@@ -1480,7 +1468,7 @@ pub struct App {
     tmux_chord_job: Option<TmuxChordJob>,
     /// In-flight query discovering which tmux session the active SSH tab is
     /// attached to (for a `.bashrc` auto-attach), with the target tab id.
-    tmux_discover_job: Option<(u64, network::Job<Result<ExecOutput, String>>)>,
+    tmux_discover_job: Option<(u64, jobs::Job<Result<ExecOutput, String>>)>,
     /// When the remote list was last refreshed, driving the auto-poll.
     tmux_remote_last: Option<std::time::Instant>,
     /// Filter text for the Settings ▸ Keybindings list.
@@ -1702,7 +1690,7 @@ fn broadcast_typed_recipients(panes: &[(u64, bool)], source: u64) -> Vec<u64> {
 /// A privileged helper command running via a worker thread.
 struct AdminTask {
     label: String,
-    rx: std::sync::mpsc::Receiver<Result<(), String>>,
+    job: jobs::Job<Result<(), String>>,
     /// Server to retry starting if the command succeeds (and no restart needed).
     retry_id: Option<String>,
     /// If set, the grant only applies after restarting Wazowski.
@@ -1853,7 +1841,7 @@ impl App {
             // update is out, and may pop up the update dialog.
             update_check: settings
                 .auto_update_check
-                .then(|| crate::update::CheckHandle::spawn(crate::update::current_version().to_owned())),
+                .then(|| crate::update::spawn_check(crate::update::current_version().to_owned())),
             update_apply: None,
             update_available: None,
             update_check_is_startup: settings.auto_update_check,
@@ -1887,7 +1875,7 @@ impl App {
             webtools: WebToolsState::default(),
             serial_ports: Vec::new(),
             serial_ports_at: std::time::Instant::now(),
-            serial_ports_job: Some(network::spawn_job(sorted_serial_devices)),
+            serial_ports_job: Some(jobs::spawn_job(sorted_serial_devices)),
             dark_mode,
             highlights: HighlightStore::load_or_default(),
             settings_category: SettingsCategory::General,
@@ -2963,20 +2951,19 @@ impl App {
         if wazowski_servers::needs_pkexec() {
             command.insert(0, "pkexec".into());
         }
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        let job = jobs::spawn_job(move || {
             // A GUI / .app launch has no controlling terminal, so the installer must
             // never prompt: force non-interactive, feed stdin from /dev/null, and
             // capture output so a failure is reported in-app instead of lost to a
             // terminal that may not exist. (dnf/apt already pass an assume-yes flag.)
-            let out = std::process::Command::new(&command[0])
+            let out = wazowski_core::process::hidden_command(&command[0])
                 .args(&command[1..])
                 .stdin(std::process::Stdio::null())
                 .env("NONINTERACTIVE", "1") // Homebrew: never prompt
                 .env("HOMEBREW_NO_AUTO_UPDATE", "1") // and skip the slow auto-update
                 .env("DEBIAN_FRONTEND", "noninteractive")
                 .output();
-            let result = match out {
+            match out {
                 Ok(o) if o.status.success() => Ok(()),
                 Ok(o) => {
                     // Report the tail of stderr (the useful part) instead of a bare code.
@@ -2991,21 +2978,20 @@ impl App {
                     })
                 }
                 Err(e) => Err(e.to_string()),
-            };
-            let _ = tx.send(result);
+            }
         });
-        self.admin_task = Some(AdminTask { label, rx, retry_id, restart_required });
+        self.admin_task = Some(AdminTask { label, job, retry_id, restart_required });
     }
 
     /// Polls a running privileged command. On success, either retries the start
     /// (install) or tells the user to restart (setcap takes effect on re-exec).
     fn poll_admin(&mut self, ctx: &egui::Context) {
         let Some(task) = &self.admin_task else { return };
-        match task.rx.try_recv() {
-            Err(std::sync::mpsc::TryRecvError::Empty) => {
+        match task.job.check() {
+            jobs::JobState::Pending => {
                 ctx.request_repaint_after(std::time::Duration::from_millis(300));
             }
-            Ok(Ok(())) => {
+            jobs::JobState::Done(Ok(())) => {
                 let task = self.admin_task.take().expect("just checked");
                 if task.restart_required {
                     self.dialog = Dialog::ServerFix {
@@ -3023,12 +3009,13 @@ impl App {
                         Dialog::StartServer { id, auto_stop: true, minutes: "60".into() };
                 }
             }
-            Ok(Err(e)) => {
+            jobs::JobState::Done(Err(e)) => {
                 let label = self.admin_task.take().map(|t| t.label).unwrap_or_default();
                 self.error = Some(format!("{label} failed: {e}"));
             }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.admin_task = None;
+            jobs::JobState::Lost => {
+                let label = self.admin_task.take().map(|t| t.label).unwrap_or_default();
+                self.error = Some(format!("{label} stopped unexpectedly"));
             }
         }
     }
@@ -3169,7 +3156,7 @@ impl App {
         }
         let detect = self.tmux_version.is_none();
         let known_missing = matches!(self.tmux_version, Some(None));
-        self.tmux_local_job = Some(network::spawn_job(move || {
+        self.tmux_local_job = Some(jobs::spawn_job(move || {
             let version = detect.then(wazowski_core::tmux::detect_local);
             // No tmux binary → nothing to list; the pane shows an install hint.
             let missing = known_missing || matches!(version, Some(None));
@@ -3290,7 +3277,7 @@ impl App {
             return; // A listing is already running.
         }
         let cmd = wazowski_core::tmux::remote_list_command();
-        self.tmux_remote_job = Some(network::spawn_job(move || match exec.run(&cmd) {
+        self.tmux_remote_job = Some(jobs::spawn_job(move || match exec.run(&cmd) {
             Ok(o) => wazowski_core::tmux::interpret_list(&o.stdout, &o.stderr, o.exit),
             Err(e) => Err(e),
         }));
@@ -3343,7 +3330,7 @@ impl App {
         let Some((_, _, exec)) = self.active_ssh_exec() else {
             return false;
         };
-        self.tmux_remote_action = Some(network::spawn_job(move || match exec.run(&cmd) {
+        self.tmux_remote_action = Some(jobs::spawn_job(move || match exec.run(&cmd) {
             Ok(o) if o.exit == 0 => Ok(()),
             Ok(o) => {
                 let msg = o.stderr.trim();
@@ -3435,7 +3422,7 @@ impl App {
             self.active = i;
         }
         let cmd = wazowski_core::tmux::remote_prefix_query_command();
-        self.tmux_detach_job = Some((tab_id, network::spawn_job(move || exec.run(&cmd)), next));
+        self.tmux_detach_job = Some((tab_id, jobs::spawn_job(move || exec.run(&cmd)), next));
     }
 
     /// Finishes a pending detach once its prefix query returns: sends the
@@ -3613,7 +3600,7 @@ impl App {
             }
             let Some((_, _, exec)) = self.active_ssh_exec() else { return };
             let cmd = wazowski_core::tmux::remote_prefix_query_command();
-            self.tmux_chord_job = Some((tab_id, key, network::spawn_job(move || exec.run(&cmd))));
+            self.tmux_chord_job = Some((tab_id, key, jobs::spawn_job(move || exec.run(&cmd))));
         } else {
             // Local: the query is a fast local command — run it inline.
             let prefix = wazowski_core::tmux::local_prefix()
@@ -3688,7 +3675,7 @@ impl App {
                 if let Some((_, _, exec)) = self.active_ssh_exec() {
                     let cmd = wazowski_core::tmux::remote_list_clients_command();
                     self.tmux_discover_job =
-                        Some((tab_id, network::spawn_job(move || exec.run(&cmd))));
+                        Some((tab_id, jobs::spawn_job(move || exec.run(&cmd))));
                 } else {
                     // Local tmux tab: the query is a quick local command.
                     let found = wazowski_core::tmux::local_attached_session();
@@ -3866,7 +3853,7 @@ impl App {
     /// Starts a "check for updates" worker and opens the update dialog.
     fn start_update_check(&mut self) {
         self.update_check =
-            Some(crate::update::CheckHandle::spawn(crate::update::current_version().to_owned()));
+            Some(crate::update::spawn_check(crate::update::current_version().to_owned()));
         self.update_check_is_startup = false;
         self.update_prompted = false;
         self.last_update_check = Some(std::time::Instant::now());
@@ -3900,7 +3887,7 @@ impl App {
                 .unwrap_or(true);
             if due {
                 self.update_check =
-                    Some(crate::update::CheckHandle::spawn(crate::update::current_version().to_owned()));
+                    Some(crate::update::spawn_check(crate::update::current_version().to_owned()));
                 self.update_check_is_startup = false;
                 self.last_update_check = Some(std::time::Instant::now());
             } else if let Some(t) = self.last_update_check {
@@ -3914,7 +3901,16 @@ impl App {
             self.update_prompted = true;
         }
         if let Some(check) = &self.update_check {
-            if let Some(outcome) = check.take() {
+            // A worker that died without answering counts as a failed check, so a
+            // user-started check can't hang on "Checking…".
+            let outcome = match check.check() {
+                jobs::JobState::Pending => None,
+                jobs::JobState::Done(outcome) => Some(outcome),
+                jobs::JobState::Lost => Some(crate::update::CheckOutcome::Error(
+                    "the update check stopped unexpectedly".into(),
+                )),
+            };
+            if let Some(outcome) = outcome {
                 self.update_check = None;
                 let user_initiated = matches!(self.dialog, Dialog::Update(UpdatePhase::Checking));
                 let startup = std::mem::take(&mut self.update_check_is_startup);
@@ -3949,7 +3945,14 @@ impl App {
             }
         }
         if let Some(apply) = &self.update_apply {
-            if let Some(outcome) = apply.take() {
+            let outcome = match apply.check() {
+                jobs::JobState::Pending => None,
+                jobs::JobState::Done(outcome) => Some(outcome),
+                jobs::JobState::Lost => Some(crate::update::ApplyOutcome::Error(
+                    "the update stopped unexpectedly".into(),
+                )),
+            };
+            if let Some(outcome) = outcome {
                 self.update_apply = None;
                 self.dialog = match outcome {
                     crate::update::ApplyOutcome::Done => Dialog::Update(UpdatePhase::Installed),
@@ -5011,7 +5014,7 @@ impl App {
             Some(Act::Download) => {
                 if let Dialog::Update(UpdatePhase::Available(rel)) = &self.dialog {
                     let rel = rel.clone();
-                    self.update_apply = Some(crate::update::ApplyHandle::spawn(
+                    self.update_apply = Some(crate::update::spawn_apply(
                         rel,
                         self.install_kind.clone(),
                     ));
@@ -8660,7 +8663,7 @@ impl App {
                 None => Vec::new(),
             };
             self.webtools.json_error = None;
-            self.webtools.json_job = Some(network::spawn_job(move || {
+            self.webtools.json_job = Some(jobs::spawn_job(move || {
                 network::http_fetch(network::HttpRequest {
                     method: "GET".to_owned(),
                     url,
@@ -8825,7 +8828,7 @@ impl App {
                 body,
             };
             self.webtools.api_error = None;
-            self.webtools.api_job = Some(network::spawn_job(move || network::http_fetch(req)));
+            self.webtools.api_job = Some(jobs::spawn_job(move || network::http_fetch(req)));
         }
     }
 
@@ -8856,7 +8859,7 @@ impl App {
                 .clicked()
             {
                 self.webtools.public_ip = None;
-                self.webtools.public_ip_job = Some(network::spawn_job(network::public_ip));
+                self.webtools.public_ip_job = Some(jobs::spawn_job(network::public_ip));
             }
             if looking {
                 ui.spinner();
@@ -13765,7 +13768,7 @@ impl eframe::App for App {
                 }
             }
             None if self.serial_ports_at.elapsed() >= std::time::Duration::from_secs(3) => {
-                self.serial_ports_job = Some(network::spawn_job(sorted_serial_devices));
+                self.serial_ports_job = Some(jobs::spawn_job(sorted_serial_devices));
             }
             None => {}
         }
@@ -15574,13 +15577,7 @@ fn print_text(text: &str) -> std::io::Result<()> {
     std::fs::write(&path, text)?;
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::process::Command::new("notepad.exe")
-            .arg("/p")
-            .arg(&path)
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()?;
+        wazowski_core::process::hidden_command("notepad.exe").arg("/p").arg(&path).spawn()?;
         Ok(())
     }
     #[cfg(not(windows))]

@@ -16,19 +16,15 @@ pub(crate) async fn serve(
     ready: &Ready,
 ) -> Result<()> {
     let port = cfg.port.to_string();
-    let mut command = Command::new("iperf3");
+    // Built from a std command so it inherits the no-console-window flag on
+    // Windows (the iperf3 server would otherwise flash a console).
+    let mut command = Command::from(wazowski_core::process::hidden_command("iperf3"));
     command.arg("-s").arg("-p").arg(&port);
     // Bind to a specific interface unless serving all of them.
     if cfg.bind != IpAddr::from([0, 0, 0, 0]) {
         command.arg("-B").arg(cfg.bind.to_string());
     }
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    // On Windows, don't flash a console window for the iperf3 server process.
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
 
     let mut child = match command.spawn() {
         Ok(c) => c,

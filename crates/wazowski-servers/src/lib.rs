@@ -297,14 +297,8 @@ pub fn needs_pkexec() -> bool {
     cfg!(target_os = "linux")
 }
 
-fn on_path(bin: &str) -> bool {
-    std::process::Command::new("sh")
-        .arg("-c")
-        .arg(format!("command -v {bin}"))
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
+// A plain PATH scan: works on Windows too, and never hands `bin` to a shell.
+use wazowski_core::process::on_path;
 
 /// Lists usable bind addresses for the UI: all interfaces, localhost, and each
 /// detected local IPv4.

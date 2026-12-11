@@ -7302,6 +7302,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tower-http",
+ "wazowski-core",
  "wazowski-ssh",
  "wazowski-term",
 ]

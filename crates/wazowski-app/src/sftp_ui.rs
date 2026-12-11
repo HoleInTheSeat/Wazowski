@@ -5,11 +5,11 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, TryRecvError};
-use std::thread;
 use std::time::SystemTime;
 
 use egui::{Color32, Context, RichText};
+
+use crate::jobs::{Job, JobState};
 use wazowski_ssh::{FileEntry, Sftp};
 
 /// Result of a background SFTP job.
@@ -70,11 +70,6 @@ fn mtime(path: &std::path::Path) -> (Option<SystemTime>, u64) {
     }
 }
 
-/// A running background job.
-struct Job {
-    rx: Receiver<Result<JobOutcome, String>>,
-}
-
 /// Browser state for one SSH session.
 pub struct FileBrowser {
     sftp: Sftp,
@@ -82,7 +77,7 @@ pub struct FileBrowser {
     entries: Vec<FileEntry>,
     selected: Option<usize>,
     status: String,
-    job: Option<Job>,
+    job: Option<Job<Result<JobOutcome, String>>>,
     /// Set once the initial home-directory listing has been kicked off.
     started: bool,
     /// Inline "new folder" name input, shown when `Some`.
@@ -160,17 +155,9 @@ impl FileBrowser {
         ctx: &Context,
         f: impl FnOnce(&Sftp) -> Result<JobOutcome, String> + Send + 'static,
     ) {
-        let (tx, rx) = std::sync::mpsc::channel();
         let sftp = self.sftp.clone();
-        let repaint = ctx.clone();
-        thread::Builder::new()
-            .name("wz-sftp".into())
-            .spawn(move || {
-                let _ = tx.send(f(&sftp));
-                repaint.request_repaint();
-            })
-            .expect("spawning a thread should not fail");
-        self.job = Some(Job { rx });
+        // Wakes the UI when done, so nothing repaints while the transfer runs.
+        self.job = Some(Job::spawn_waking(ctx, move || f(&sftp)));
         self.status = "Working…".into();
     }
 
@@ -181,11 +168,9 @@ impl FileBrowser {
     /// Checks a running job for completion.
     fn poll(&mut self, ctx: &Context) {
         let Some(job) = &self.job else { return };
-        match job.rx.try_recv() {
-            Err(TryRecvError::Empty) => {
-                ctx.request_repaint();
-            }
-            Ok(Ok(JobOutcome::Listed { cwd, entries })) => {
+        match job.check() {
+            JobState::Pending => {}
+            JobState::Done(Ok(JobOutcome::Listed { cwd, entries })) => {
                 self.cwd = cwd;
                 self.entries = entries;
                 self.selected = None;
@@ -193,7 +178,7 @@ impl FileBrowser {
                 self.job = None;
                 self.last_refresh = std::time::Instant::now();
             }
-            Ok(Ok(JobOutcome::Opened { remote, local })) => {
+            JobState::Done(Ok(JobOutcome::Opened { remote, local })) => {
                 self.job = None;
                 self.status.clear();
                 match open::that(&local) {
@@ -201,19 +186,19 @@ impl FileBrowser {
                     Err(e) => self.status = format!("could not open the file: {e}"),
                 }
             }
-            Ok(Ok(JobOutcome::Acted)) => {
+            JobState::Done(Ok(JobOutcome::Acted)) => {
                 self.job = None;
                 self.refresh(ctx);
             }
-            Ok(Ok(JobOutcome::Noop)) => {
+            JobState::Done(Ok(JobOutcome::Noop)) => {
                 self.status.clear();
                 self.job = None;
             }
-            Ok(Err(e)) => {
+            JobState::Done(Err(e)) => {
                 self.status = e;
                 self.job = None;
             }
-            Err(TryRecvError::Disconnected) => {
+            JobState::Lost => {
                 self.status = "the operation did not complete".into();
                 self.job = None;
             }

@@ -285,7 +285,10 @@ default-features = false
 
 [dependencies.rsa]
 version = "^0.10.0-rc.18"
-features = ["std"]
+# Wazowski: rsa 0.10.0 final gates PKCS#1 v1.5 (used by jwe.rs/signature.rs)
+# behind this feature; without it picky only built when another crate in the
+# graph happened to enable it.
+features = ["std", "pkcs1v15"]
 
 [dependencies.rustcrypto-ff]
 version = "^0.14.0-rc.1"

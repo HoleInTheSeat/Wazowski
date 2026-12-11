@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+wazowski-core.workspace = true
 log.workspace = true
 serde = { workspace = true, features = ["derive"] }
 tokio.workspace = true

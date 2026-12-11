@@ -13,10 +13,11 @@
 //! Network/IO runs on a worker thread; the UI polls a shared cell.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
+
+use crate::jobs::Job;
 
 const REPO: &str = "HoleInTheSeat/Wazowski";
 const USER_AGENT: &str = concat!("Wazowski/", env!("CARGO_PKG_VERSION"));
@@ -125,7 +126,7 @@ pub fn install_kind() -> InstallKind {
         if system || !is_writable(&exe) {
             // If the running binary is owned by our RPM and we can prompt for
             // admin rights, we can still update it (download .rpm + pkexec install).
-            if rpm_owns(&exe) && has_bin("pkexec") {
+            if rpm_owns(&exe) && wazowski_core::process::on_path("pkexec") {
                 return InstallKind::Rpm(exe);
             }
             return InstallKind::Managed;
@@ -396,9 +397,9 @@ fn install_rpm(release: &Release) -> Result<()> {
             let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644));
         }
         // Build the install command (absolute program path; pkexec runs it as root).
-        let (prog, mut args) = if let Some(dnf) = bin_path("dnf") {
+        let (prog, mut args) = if let Some(dnf) = wazowski_core::process::which("dnf") {
             (dnf, vec!["install".into(), "-y".into(), "--nogpgcheck".into()])
-        } else if let Some(rpm) = bin_path("rpm") {
+        } else if let Some(rpm) = wazowski_core::process::which("rpm") {
             (rpm, vec!["-Uvh".into(), "--replacepkgs".into()])
         } else {
             bail!("neither dnf nor rpm was found to install the update");
@@ -427,11 +428,6 @@ fn install_rpm(release: &Release) -> Result<()> {
 
 /// The absolute path of an executable named `name` on `PATH`, if any.
 #[cfg(target_os = "linux")]
-fn bin_path(name: &str) -> Option<PathBuf> {
-    std::env::var_os("PATH")
-        .and_then(|paths| std::env::split_paths(&paths).map(|d| d.join(name)).find(|p| p.is_file()))
-}
-
 /// Whether the `wazowski` RPM package owns `exe` (so rpm/dnf can upgrade it).
 #[cfg(target_os = "linux")]
 fn rpm_owns(exe: &std::path::Path) -> bool {
@@ -445,10 +441,6 @@ fn rpm_owns(exe: &std::path::Path) -> bool {
 
 /// Whether an executable named `name` is on `PATH`.
 #[cfg(target_os = "linux")]
-fn has_bin(name: &str) -> bool {
-    bin_path(name).is_some()
-}
-
 /// Relaunches the (now-updated) app and exits this process.
 pub fn relaunch(kind: &InstallKind) -> ! {
     if let Some(exe) = kind.launch_target() {
@@ -469,35 +461,17 @@ pub enum CheckOutcome {
     Error(String),
 }
 
-/// A background update check; poll [`take`](CheckHandle::take) for the result.
-pub struct CheckHandle {
-    cell: Arc<Mutex<Option<CheckOutcome>>>,
-}
-
-impl CheckHandle {
-    /// Spawns a check against the given current version.
-    pub fn spawn(current: String) -> Self {
-        let cell = Arc::new(Mutex::new(None));
-        let out = cell.clone();
-        std::thread::spawn(move || {
-            let outcome = match latest_release() {
-                Ok(mut rel) if is_newer(&rel.version, &current) => {
-                    // Best-effort: a failed list fetch keeps the latest's own flag.
-                    rel.security |= security_since(&current).unwrap_or(false);
-                    CheckOutcome::Available(rel)
-                }
-                Ok(_) => CheckOutcome::UpToDate,
-                Err(e) => CheckOutcome::Error(format!("{e:#}")),
-            };
-            *out.lock().expect("update cell poisoned") = Some(outcome);
-        });
-        Self { cell }
-    }
-
-    /// Returns the outcome once the check finishes (and clears it).
-    pub fn take(&self) -> Option<CheckOutcome> {
-        self.cell.lock().expect("update cell poisoned").take()
-    }
+/// Starts a background update check against the given current version.
+pub fn spawn_check(current: String) -> Job<CheckOutcome> {
+    Job::spawn(move || match latest_release() {
+        Ok(mut rel) if is_newer(&rel.version, &current) => {
+            // Best-effort: a failed list fetch keeps the latest's own flag.
+            rel.security |= security_since(&current).unwrap_or(false);
+            CheckOutcome::Available(rel)
+        }
+        Ok(_) => CheckOutcome::UpToDate,
+        Err(e) => CheckOutcome::Error(format!("{e:#}")),
+    })
 }
 
 /// The result of a background download+apply.
@@ -506,28 +480,12 @@ pub enum ApplyOutcome {
     Error(String),
 }
 
-/// A background download+install; poll [`take`](ApplyHandle::take).
-pub struct ApplyHandle {
-    cell: Arc<Mutex<Option<ApplyOutcome>>>,
-}
-
-impl ApplyHandle {
-    pub fn spawn(release: Release, kind: InstallKind) -> Self {
-        let cell = Arc::new(Mutex::new(None));
-        let out = cell.clone();
-        std::thread::spawn(move || {
-            let outcome = match download_and_apply(&release, &kind) {
-                Ok(()) => ApplyOutcome::Done,
-                Err(e) => ApplyOutcome::Error(format!("{e:#}")),
-            };
-            *out.lock().expect("apply cell poisoned") = Some(outcome);
-        });
-        Self { cell }
-    }
-
-    pub fn take(&self) -> Option<ApplyOutcome> {
-        self.cell.lock().expect("apply cell poisoned").take()
-    }
+/// Starts a background download+install of `release`.
+pub fn spawn_apply(release: Release, kind: InstallKind) -> Job<ApplyOutcome> {
+    Job::spawn(move || match download_and_apply(&release, &kind) {
+        Ok(()) => ApplyOutcome::Done,
+        Err(e) => ApplyOutcome::Error(format!("{e:#}")),
+    })
 }
 
 #[cfg(test)]
