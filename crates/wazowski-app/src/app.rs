@@ -34,7 +34,7 @@ use crate::file_list::RemoteFiles;
 use crate::jobs;
 use wazowski_core::folders;
 use crate::network::{self, HostHit, LocalPort, PortHit, ScanHandle};
-use crate::panes::{Home, PaneAction, Panes, SplitDir, SwapTarget};
+use crate::panes::{Home, PaneAction, Panes, SplitDir, SwapTarget, TermLook};
 use crate::remote_view::{RemoteKind, RemoteTab};
 use crate::settings::{NewTabPlacement, Settings, StartupTab, WebScheme};
 use crate::sftp_ui::FileBrowser;
@@ -340,9 +340,13 @@ fn settings_category_terms(cat: SettingsCategory) -> &'static [&'static str] {
             "alert",
             "ignore version",
         ],
+        SettingsCategory::Appearance => &[
+            "theme", "dark", "light", "midnight", "matrix", "colors", "accent", "font",
+            "custom theme", "palette", "terminal colors", "monospace",
+        ],
         SettingsCategory::Tabs => &[
             "new tab", "placement", "duplicate", "far right", "switch", "open tab", "reconnect",
-            "reuse",
+            "reuse", "confirm", "close tab",
         ],
         SettingsCategory::Vault => &[
             "vault",
@@ -769,6 +773,10 @@ enum Dialog {
     },
     ConfirmDeleteVault,
     ConfirmQuit,
+    /// Confirm closing a tab whose session is still running.
+    ConfirmCloseTab { tab_id: u64, dont_ask: bool },
+    /// Confirm "Close others": closes every tab except `keep_id`.
+    ConfirmCloseOthers { keep_id: u64, dont_ask: bool },
     /// Confirm typing multi-line clipboard text into a remote session (the
     /// embedded newlines act as Enter presses, which can run commands).
     ConfirmTypeText(String),
@@ -1415,8 +1423,13 @@ pub struct App {
     /// In-flight serial device scan (a udev/sysfs or registry walk — kept off
     /// the UI thread).
     serial_ports_job: Option<jobs::Job<Vec<SerialDevice>>>,
-    /// Whether the dark theme is active (the default).
-    dark_mode: bool,
+    /// The active theme (resolved from settings) and its terminal palette.
+    theme: crate::theme::Theme,
+    term_palette: wazowski_term::Palette,
+    /// Loaded theme background images (terminal area, side panel).
+    bg_images: crate::bg_image::BgImages,
+    /// Settings → Appearance state: the system font scan and unsaved edits.
+    appearance: AppearanceState,
     /// Terminal highlight rules (regex → color).
     highlights: HighlightStore,
     /// Which settings category is shown.
@@ -1629,6 +1642,7 @@ enum ToolsItem {
 enum SettingsCategory {
     #[default]
     General,
+    Appearance,
     Tabs,
     Vault,
     Terminal,
@@ -1769,43 +1783,6 @@ enum DragPayload {
     Folder { store: StoreId, path: String },
 }
 
-/// Adds a broad-coverage fallback font so UI symbol glyphs (arrows, split and
-/// broadcast icons, …) render instead of showing missing-glyph boxes.
-/// Applies the base light/dark theme plus a visible outline on inactive widgets
-/// so text fields (and buttons) have an obvious border before you hover them.
-fn apply_visuals(ctx: &egui::Context, dark: bool) {
-    // Pin the theme preference so egui stops following the OS theme. Without this
-    // it resolves the theme from the system each frame (the default is
-    // `System`), which clobbers the user's saved choice on the next repaint.
-    ctx.set_theme(if dark { egui::ThemePreference::Dark } else { egui::ThemePreference::Light });
-    let mut visuals = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
-    let stroke = egui::Stroke::new(1.0, if dark { Color32::from_gray(95) } else { Color32::from_gray(150) });
-    visuals.widgets.inactive.bg_stroke = stroke;
-    ctx.set_visuals(visuals);
-}
-
-fn install_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert(
-        "dejavu-sans".to_owned(),
-        std::sync::Arc::new(egui::FontData::from_static(include_bytes!(
-            "../assets/DejaVuSans.ttf"
-        ))),
-    );
-    fonts.font_data.insert(
-        "phosphor".to_owned(),
-        std::sync::Arc::new(egui::FontData::from_static(crate::icons::FONT)),
-    );
-    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-        let fam = fonts.families.entry(family).or_default();
-        fam.push("dejavu-sans".to_owned());
-        // Phosphor is icons-only (private-use codepoints), so as the last fallback
-        // it renders our icon glyphs without affecting any normal text.
-        fam.push("phosphor".to_owned());
-    }
-    ctx.set_fonts(fonts);
-}
-
 impl App {
     pub fn new(
         ctx: &egui::Context,
@@ -1841,7 +1818,6 @@ impl App {
                 }
             });
         }
-        install_fonts(ctx);
         let tree_dir = SessionStore::default_tree_dir().unwrap_or_else(|_| "sessions".into());
         let legacy = SessionStore::default_path().unwrap_or_else(|_| "sessions.toml".into());
         let sessions = SessionStore::open_local(tree_dir, legacy);
@@ -1878,7 +1854,7 @@ impl App {
             MacroStore::default_path().and_then(MacroStore::load).unwrap_or_else(|_| MacroStore::empty());
         let settings = Settings::load_or_default();
         // Captured before `settings` is moved into the struct below.
-        let dark_mode = settings.dark_mode;
+        let theme = settings.active_theme();
 
         let mut app = Self {
             tabs: Vec::new(),
@@ -1929,7 +1905,10 @@ impl App {
             serial_ports: Vec::new(),
             serial_ports_at: std::time::Instant::now(),
             serial_ports_job: Some(jobs::spawn_job(sorted_serial_devices)),
-            dark_mode,
+            term_palette: theme.terminal.palette(),
+            bg_images: Default::default(),
+            theme,
+            appearance: AppearanceState::default(),
             highlights: HighlightStore::load_or_default(),
             settings_category: SettingsCategory::General,
             env_checks: None,
@@ -1987,7 +1966,9 @@ impl App {
             tab_drag: None,
         };
         app.migrate_servers_one_per_kind();
-        apply_visuals(ctx, app.dark_mode);
+        if let Some(e) = crate::theme::apply(ctx, &app.theme) {
+            app.error = Some(e);
+        }
         // Restore the saved interface scale (egui resets zoom to 1.0 each launch).
         ctx.set_zoom_factor(crate::settings::clamp_ui_scale(app.settings.ui_scale));
         app.open_startup_tab(ctx);
@@ -2318,6 +2299,111 @@ impl App {
                 let t = self.tabs.remove(new);
                 self.tabs.insert(dest, t);
                 self.active = dest;
+            }
+        }
+    }
+
+    /// Whether the tab's session is still running (a live terminal or remote
+    /// desktop). Ended, connecting and detached-placeholder tabs aren't.
+    fn tab_is_live(&self, index: usize) -> bool {
+        match self.tabs.get(index).map(|t| &t.content) {
+            Some(TabContent::Terminal(panes)) => !panes.all_exited(),
+            Some(TabContent::Remote(remote)) => !remote.ended(),
+            _ => false,
+        }
+    }
+
+    /// Closes a tab from the ✕ button or the close shortcut: asks first if its
+    /// session is still running, otherwise closes right away.
+    fn request_close_tab(&mut self, index: usize) {
+        if self.settings.confirm_close_live_tab && self.tab_is_live(index) {
+            self.dialog = Dialog::ConfirmCloseTab { tab_id: self.tabs[index].id, dont_ask: false };
+        } else {
+            self.close_tab(index);
+        }
+    }
+
+    fn show_confirm_close_tab(&mut self, ctx: &egui::Context) {
+        let Dialog::ConfirmCloseTab { tab_id, mut dont_ask } = self.dialog else { return };
+        let Some(index) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            // The tab went away on its own meanwhile.
+            self.dialog = Dialog::None;
+            return;
+        };
+        let label = self.tabs[index].label.clone();
+        let choice = dialogs::confirm(
+            ctx,
+            "close-live-tab",
+            360.0,
+            "Close tab?",
+            |ui| {
+                ui.label(format!("\"{label}\" is still running. Closing the tab ends its session."));
+                ui.add_space(4.0);
+                ui.checkbox(&mut dont_ask, "Don't ask again");
+            },
+            "Close",
+        );
+        match choice {
+            Choice::Open => self.dialog = Dialog::ConfirmCloseTab { tab_id, dont_ask },
+            Choice::Cancel => self.dialog = Dialog::None,
+            Choice::Ok => {
+                self.dialog = Dialog::None;
+                if dont_ask {
+                    self.settings.confirm_close_live_tab = false;
+                    self.save_settings_or_report();
+                }
+                self.close_tab(index);
+            }
+        }
+    }
+
+    /// Closes every tab except the one with id `keep_id`.
+    fn close_other_tabs(&mut self, keep_id: u64) {
+        let mut j = 0;
+        while j < self.tabs.len() {
+            if self.tabs[j].id != keep_id {
+                self.close_tab(j);
+            } else {
+                j += 1;
+            }
+        }
+    }
+
+    fn show_confirm_close_others(&mut self, ctx: &egui::Context) {
+        let Dialog::ConfirmCloseOthers { keep_id, mut dont_ask } = self.dialog else { return };
+        let count = self.tabs.iter().filter(|t| t.id != keep_id).count();
+        if count == 0 || !self.tabs.iter().any(|t| t.id == keep_id) {
+            self.dialog = Dialog::None;
+            return;
+        }
+        let live = (0..self.tabs.len()).filter(|&i| self.tabs[i].id != keep_id && self.tab_is_live(i)).count();
+        let title = if count == 1 { "Close 1 tab?".to_owned() } else { format!("Close {count} tabs?") };
+        let choice = dialogs::confirm(
+            ctx,
+            "close-other-tabs",
+            360.0,
+            title,
+            |ui| {
+                ui.label("Every tab except this one will be closed.");
+                if live > 0 {
+                    let which = if live == 1 { "1 of them is".to_owned() } else { format!("{live} of them are") };
+                    ui.label(format!("{which} still running; closing ends those sessions."));
+                }
+                ui.add_space(4.0);
+                ui.checkbox(&mut dont_ask, "Don't ask again");
+            },
+            "Close",
+        );
+        match choice {
+            Choice::Open => self.dialog = Dialog::ConfirmCloseOthers { keep_id, dont_ask },
+            Choice::Cancel => self.dialog = Dialog::None,
+            Choice::Ok => {
+                self.dialog = Dialog::None;
+                if dont_ask {
+                    self.settings.confirm_close_others = false;
+                    self.save_settings_or_report();
+                }
+                self.close_other_tabs(keep_id);
             }
         }
     }
@@ -3087,7 +3173,7 @@ impl App {
             self.open_local_shell(ctx);
         }
         if triggered(Action::CloseTab, ctx, &self.keymap) && !self.tabs.is_empty() {
-            self.close_tab(self.active);
+            self.request_close_tab(self.active);
         }
         if !self.tabs.is_empty() {
             let n = self.tabs.len();
@@ -4055,7 +4141,7 @@ impl App {
         let mut quit = false;
         let mut toggle_max = false;
         let mut minimize = false;
-        let mut toggle_theme = false;
+        let mut pick_theme: Option<String> = None;
         let mut check_update = false;
         // The menu item for an available update, and the dot on the menu icon
         // (hidden for a version the user chose to ignore). Security updates are red.
@@ -4145,14 +4231,23 @@ impl App {
                 if ui.button(icons::MINUS).on_hover_text("Minimize").clicked() {
                     minimize = true;
                 }
-                let (icon, hint) = if self.dark_mode {
-                    (icons::SUN, "Switch to light mode")
-                } else {
-                    (icons::MOON, "Switch to dark mode")
-                };
-                if ui.button(icon).on_hover_text(hint).clicked() {
-                    toggle_theme = true;
-                }
+                let current = self.theme.name.clone();
+                ui.menu_button(icons::PALETTE, |ui| {
+                    let builtins = crate::theme::builtins();
+                    for t in builtins.iter().chain(&self.settings.custom_themes) {
+                        if ui.radio(t.name == current, &t.name).clicked() {
+                            pick_theme = Some(t.name.clone());
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("Customize…").clicked() {
+                        pick_theme = Some(String::new());
+                        ui.close();
+                    }
+                })
+                .response
+                .on_hover_text("Theme");
             });
         });
 
@@ -4181,14 +4276,15 @@ impl App {
             let max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
         }
-        if toggle_theme {
-            self.dark_mode = !self.dark_mode;
-            apply_visuals(ctx, self.dark_mode);
-            // Persist the choice so it's restored on the next launch.
-            self.settings.dark_mode = self.dark_mode;
-            if let Err(e) = self.settings.save() {
-                self.error = Some(format!("Could not save the theme setting: {e:#}"));
+        match pick_theme.as_deref() {
+            // "Customize…": open Settings → Appearance.
+            Some("") => {
+                self.sidebar_view = SidebarView::Settings;
+                self.sidebar_collapsed = false;
+                self.settings_category = SettingsCategory::Appearance;
             }
+            Some(name) => self.set_theme(ctx, name.to_owned()),
+            None => {}
         }
     }
 
@@ -4247,6 +4343,7 @@ impl App {
             ui.add_space(8.0);
             match self.settings_category {
                 SettingsCategory::General => self.settings_general(ui, &mut changed),
+                SettingsCategory::Appearance => self.settings_appearance(ui),
                 SettingsCategory::Tabs => self.settings_tabs(ui, &mut changed),
                 SettingsCategory::Vault => self.settings_vault(ui, &mut changed, &mut backup_now),
                 SettingsCategory::Terminal => {
@@ -4443,6 +4540,23 @@ impl App {
                 "When a saved session is already open in a tab, opening it again from \
                  the Sessions pane switches to that tab rather than starting a second \
                  connection.",
+            )
+            .changed()
+        {
+            *changed = true;
+        }
+        if ui
+            .checkbox(&mut self.settings.confirm_close_others, "Confirm \"Close others\"")
+            .on_hover_text("Ask before the tab menu's \"Close others\" closes the other tabs.")
+            .changed()
+        {
+            *changed = true;
+        }
+        if ui
+            .checkbox(&mut self.settings.confirm_close_live_tab, "Confirm closing a connected tab")
+            .on_hover_text(
+                "Ask before closing a tab whose session is still running. Tabs whose \
+                 session has ended or disconnected always close right away.",
             )
             .changed()
         {
@@ -5295,6 +5409,7 @@ impl App {
         let needle = self.filter_settings.to_lowercase();
         let all = [
             (SettingsCategory::General, "General"),
+            (SettingsCategory::Appearance, "Appearance"),
             (SettingsCategory::Tabs, "Tabs"),
             (SettingsCategory::Vault, "Vault"),
             (SettingsCategory::Terminal, "Terminal"),
@@ -5891,7 +6006,12 @@ impl App {
             .show_separator_line(true)
             .frame(
                 egui::Frame::new()
-                    .fill(ui.visuals().panel_fill)
+                    // Let a side-panel background image show through.
+                    .fill(if self.theme.sidebar_image.is_some() {
+                        Color32::TRANSPARENT
+                    } else {
+                        ui.visuals().panel_fill
+                    })
                     .inner_margin(egui::Margin::symmetric(6, 4)),
             )
             .show(ui, |ui| {
@@ -7485,10 +7605,23 @@ impl App {
                                         };
                                         // No selected fill (it drowned out colored
                                         // labels); the active tab gets an outline.
-                                        let resp = ui.add(
-                                            egui::Button::selectable(false, text)
-                                                .sense(egui::Sense::click_and_drag()),
-                                        );
+                                        // The close ✕ sits inside the tab, right of
+                                        // the name: the tab reserves a slot for it and
+                                        // a small button is placed over that slot (the
+                                        // later widget wins the click).
+                                        let x_slot = egui::IdSalt::new(("tab-close", tab_ids[i]));
+                                        let atom = egui::Button::selectable(
+                                            false,
+                                            (text, egui::Atom::custom(x_slot, egui::Vec2::splat(16.0))),
+                                        )
+                                        .sense(egui::Sense::click_and_drag())
+                                        .atom_ui(ui);
+                                        let resp = atom.response.clone();
+                                        if let Some(slot) = atom.rect(x_slot)
+                                            && tab_close_button(ui, slot, resp.rect, tab_ids[i])
+                                        {
+                                            close = Some(i);
+                                        }
                                         if i == active {
                                             let v = ui.visuals();
                                             ui.painter().rect_stroke(
@@ -7511,6 +7644,10 @@ impl App {
                                 // release doesn't select a tab.
                                 if resp.clicked() && drag_id.is_none() {
                                     clicked_tab = Some(i);
+                                }
+                                // Middle-click duplicates the tab.
+                                if resp.middle_clicked() && drag_id.is_none() {
+                                    tab_action = Some(TabAct::Duplicate(i));
                                 }
                                 if resp.drag_started() && drag_id.is_none() {
                                     let press_x = ui
@@ -7558,9 +7695,6 @@ impl App {
                                         ui.close();
                                     }
                                 });
-                                if ui.small_button(icons::X).on_hover_text("Close tab").clicked() {
-                                    close = Some(i);
-                                }
                                 ui.separator();
                                 });
                             }
@@ -7770,19 +7904,16 @@ impl App {
             }
             Some(TabAct::CloseOthers(i)) => {
                 let keep_id = self.tabs[i].id;
-                let mut j = 0;
-                while j < self.tabs.len() {
-                    if self.tabs[j].id != keep_id {
-                        self.close_tab(j);
-                    } else {
-                        j += 1;
-                    }
+                if self.settings.confirm_close_others {
+                    self.dialog = Dialog::ConfirmCloseOthers { keep_id, dont_ask: false };
+                } else {
+                    self.close_other_tabs(keep_id);
                 }
             }
             None => {}
         }
         if let Some(i) = close {
-            self.close_tab(i);
+            self.request_close_tab(i);
         }
     }
 
@@ -7885,6 +8016,12 @@ impl App {
             Some(tab) => match &mut tab.content {
                 TabContent::Terminal(panes) => {
                     let origin = tab.origin_term;
+                    let transparent = paint_terminal_backdrop(
+                        ui,
+                        &self.theme,
+                        &mut self.bg_images,
+                        &mut self.error,
+                    );
                     let result = panes.show(
                         ui,
                         interactive,
@@ -7897,6 +8034,7 @@ impl App {
                         &mut pane_action,
                         focus_request,
                         Some(self.keymap.get(Action::Paste)),
+                        TermLook { palette: &self.term_palette, transparent },
                     );
                     broadcast_src = result.broadcast;
                     clicked_terminal = result.clicked;
@@ -7911,6 +8049,17 @@ impl App {
                 TabContent::Detached { .. } => {}
             },
             None => {
+                // The welcome backdrop: the terminal image (if enabled), with
+                // the digital rain falling over it.
+                if self.theme.welcome_image
+                    && let Some(img) = &self.theme.terminal_image
+                    && let Some(e) = self.bg_images.paint(ui, ui.max_rect(), img)
+                {
+                    self.error = Some(e);
+                }
+                if self.theme.digital_rain {
+                    crate::theme::paint_digital_rain(ui, ui.max_rect(), self.theme.accent.color());
+                }
                 ui.vertical_centered(|ui| {
                     ui.add_space(ui.available_height() / 4.0);
                     ui.heading("Wazowski");
@@ -8147,7 +8296,9 @@ impl App {
             && let TabContent::Terminal(panes) = &mut tab.content
         {
             let fs = tab.font_size;
-            let _ = panes.show(ui, false, false, None, &[], None, fs, &[], &mut None, false, None);
+            let transparent = paint_terminal_backdrop(ui, &self.theme, &mut self.bg_images, &mut self.error);
+            let look = TermLook { palette: &self.term_palette, transparent };
+            let _ = panes.show(ui, false, false, None, &[], None, fs, &[], &mut None, false, None, look);
         }
         match act {
             Some(EndAct::Restart) => {
@@ -9763,6 +9914,8 @@ impl App {
             Dialog::EditFolder { .. } => self.show_edit_folder(ctx),
             Dialog::ConfirmDeleteVault => self.show_confirm_delete_vault(ctx),
             Dialog::ConfirmQuit => self.show_confirm_quit(ctx),
+            Dialog::ConfirmCloseTab { .. } => self.show_confirm_close_tab(ctx),
+            Dialog::ConfirmCloseOthers { .. } => self.show_confirm_close_others(ctx),
             Dialog::ConfirmTypeText(_) => self.show_confirm_type_text(ctx),
             Dialog::ConfirmDeleteHistory { .. } => self.show_confirm_delete_history(ctx),
             Dialog::ConfirmImportVault { .. } => self.show_confirm_import_vault(ctx),
@@ -10912,7 +11065,7 @@ impl App {
                     ui.end_row();
                 });
                 if f.ports.is_empty() {
-                    ui.colored_label(Color32::LIGHT_YELLOW, "No serial ports detected.");
+                    ui.colored_label(crate::dialogs::warn_color(ui), "No serial ports detected.");
                 }
                 if let Some(error) = &f.error {
                     dialogs::error_label(ui, error.as_str());
@@ -11055,7 +11208,7 @@ impl App {
         let mut cancel = false;
         egui::Modal::new(egui::Id::unique("server-fix")).show(ctx, |ui| {
             ui.set_width(420.0);
-            ui.heading(RichText::new(format!("⚠ {title}")).color(Color32::LIGHT_YELLOW));
+            ui.heading(RichText::new(format!("⚠ {title}")).color(crate::dialogs::warn_color(ui)));
             ui.label(message);
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -11094,7 +11247,7 @@ impl App {
         let mut choice: Option<u8> = None;
         egui::Modal::new(egui::Id::unique("missing-share")).show(ctx, |ui| {
             ui.set_width(420.0);
-            ui.heading(RichText::new("⚠ Shared source unavailable").color(Color32::LIGHT_RED));
+            ui.heading(RichText::new("⚠ Shared source unavailable").color(crate::dialogs::error_color(ui)));
             ui.label(format!("'{name}': {status}"));
             ui.label(
                 RichText::new("Your local cache is still available (read-only).").weak(),
@@ -11172,7 +11325,7 @@ impl App {
                 cancel |= ui.button("Cancel").clicked();
                 // Destructive: throw away the local changes and pull the remote.
                 discard |= ui
-                    .button(RichText::new("Discard & pull fresh").color(Color32::LIGHT_RED))
+                    .button(RichText::new("Discard & pull fresh").color(crate::dialogs::error_color(ui)))
                     .on_hover_text(
                         "Throw away the local changes listed above and replace them with a \
                          fresh copy from the remote. This cannot be undone.",
@@ -12917,7 +13070,7 @@ impl App {
                 let uses_vault = form.auth == AuthChoice::Vault;
                 if uses_vault && !vault_unlocked {
                     ui.colored_label(
-                        Color32::LIGHT_YELLOW,
+                        crate::dialogs::warn_color(ui),
                         "Unlock or create the vault to use saved credentials.",
                     );
                 }
@@ -13173,7 +13326,7 @@ impl App {
                     }
                     ConnectAuth::Vault => {
                         if !vault_unlocked {
-                            ui.colored_label(Color32::LIGHT_YELLOW, "Unlock the vault first.");
+                            ui.colored_label(crate::dialogs::warn_color(ui), "Unlock the vault first.");
                         } else {
                             vault_picker_ui(
                                 ui,
@@ -13860,7 +14013,14 @@ impl eframe::App for App {
             self.panel_w = w;
             left.resizable(false).exact_size(w)
         };
-        left.show(ui, |ui| self.sidebar(ui, &ctx));
+        left.show(ui, |ui| {
+            if let Some(img) = &self.theme.sidebar_image
+                && let Some(e) = self.bg_images.paint(ui, ui.clip_rect(), img)
+            {
+                self.error = Some(e);
+            }
+            self.sidebar(ui, &ctx)
+        });
         egui::Panel::top("tabs").show(ui, |ui| self.tab_strip(ui));
         if let Some(error) = self.error.clone() {
             egui::Panel::bottom("error").show(ui, |ui| {
@@ -13907,7 +14067,10 @@ impl eframe::App for App {
             let _ = self.store_upsert(&store, session);
         }
 
-        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.central(ui));
+        // Filled with the theme's background: the welcome and connecting screens
+        // draw no background of their own (terminals and remote views do).
+        let fill = ui.visuals().panel_fill;
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(fill)).show(ui, |ui| self.central(ui));
 
         self.process_all_terminals(&ctx);
         self.poll_updates(&ctx);
@@ -15429,7 +15592,7 @@ fn host_key_prompt_ui(
     let info = &prompt.info;
     egui::Frame::group(ui.style()).show(ui, |ui| {
         if prompt.changed {
-            ui.label(RichText::new("⚠ Host key changed").color(Color32::LIGHT_RED).strong());
+            ui.label(RichText::new("⚠ Host key changed").color(crate::dialogs::error_color(ui)).strong());
             ui.label(
                 "The server's key is different from the one previously recorded. This can mean a \
                  man-in-the-middle attack — or that the server was reinstalled. Only continue if \
@@ -15831,6 +15994,50 @@ fn step_editor(ui: &mut egui::Ui, step: &mut Step) {
     }
 }
 
+
+/// The ✕ inside a tab: a small square hover box centered on the tab's
+/// midline within the slot the tab reserved for it, with the cross drawn as two
+/// lines (an icon glyph sits off-center because of font metrics). Returns
+/// true when clicked.
+fn tab_close_button(ui: &mut egui::Ui, slot: egui::Rect, tab: egui::Rect, tab_id: u64) -> bool {
+    let size = slot.width().min(tab.height() - 6.0).max(10.0);
+    let rect = egui::Rect::from_center_size(egui::pos2(slot.center().x, tab.center().y), egui::Vec2::splat(size));
+    let resp = ui
+        .interact(rect, egui::Id::unique(("tab-close", tab_id)), egui::Sense::click())
+        .on_hover_text("Close tab");
+    let visuals = ui.style().interact(&resp);
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 3.0, visuals.weak_bg_fill);
+    }
+    let color = if resp.hovered() { visuals.fg_stroke.color } else { ui.visuals().weak_text_color() };
+    let arm = size * 0.22;
+    let c = rect.center();
+    let stroke = egui::Stroke::new(1.4, color);
+    ui.painter().line_segment([c + egui::vec2(-arm, -arm), c + egui::vec2(arm, arm)], stroke);
+    ui.painter().line_segment([c + egui::vec2(-arm, arm), c + egui::vec2(arm, -arm)], stroke);
+    resp.clicked()
+}
+
+/// Paints the theme's terminal background image (over the terminal background
+/// color) across the remaining area. Returns whether it did, in which case the
+/// terminals should draw with a transparent background.
+fn paint_terminal_backdrop(
+    ui: &egui::Ui,
+    theme: &crate::theme::Theme,
+    images: &mut crate::bg_image::BgImages,
+    error: &mut Option<String>,
+) -> bool {
+    let Some(img) = &theme.terminal_image else { return false };
+    let rect = ui.available_rect_before_wrap();
+    ui.painter().rect_filled(rect, 0.0, theme.terminal.background.color());
+    if let Some(e) = images.paint(ui, rect, img) {
+        *error = Some(e);
+    }
+    true
+}
+
+mod appearance;
+use appearance::AppearanceState;
 
 #[cfg(test)]
 mod tests {

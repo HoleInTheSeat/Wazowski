@@ -20,9 +20,26 @@ plain TOML files in your config dir (`~/.config/wazowski/` on Linux).
 - **Open web GUI scheme** — whether the session "Open web GUI" action uses
   `https://` or `http://`.
 
-> **Theme:** the light/dark toggle is the **☀ / 🌙** button in the title bar (not a
-> Settings entry). Your choice is **remembered between launches** — Wazowski keeps
-> the theme you last picked rather than following the OS theme on each start.
+### Appearance
+- **Theme** — pick a built-in theme (**Dark**, **Light**, **Midnight**: dark with a
+  neon purple accent, **Matrix**: green-on-black with a monospace interface and
+  falling code on the welcome screen) or one of your own. The **palette** button in
+  the title bar switches themes quickly. Your choice is remembered between launches.
+- **Custom themes** — change anything on this page and a built-in theme is saved
+  as a custom copy (e.g. "Dark custom"). Custom themes can be duplicated, renamed,
+  deleted, and exported/imported as `.toml` files to share.
+  - *Interface:* dark/light base, accent, background, surface (dialogs and menus),
+    input fields and text colors; monospace interface font; digital rain.
+  - *Side panel image* and terminal *Background image* — static (PNG, JPEG, BMP,
+    WebP) or animated (GIF, WebP, APNG). Set the strength (how strongly it shows)
+    and how it fills the area: fill/crop, fit, stretch, tile, or **position &
+    size** (one of nine spots, sized as a share of the background that scales with
+    the window). The terminal image can also show on the welcome screen, under the
+    digital rain if that's on. An exported theme stores the image's path, not the
+    image.
+  - *Terminal:* font (any installed monospace font, or a font file), text,
+    background, cursor and selection colors, and the 16 terminal colors, with a
+    live preview.
 
 ### Tabs
 - **New-tab placement** — far right, next to the current tab, or only duplicates
@@ -30,6 +47,11 @@ plain TOML files in your config dir (`~/.config/wazowski/` on Linux).
 - **Switch to an open tab instead of reconnecting** — when a saved session is
   already open, opening it again from the Sessions pane switches to its tab
   rather than starting a second connection. Off by default.
+- **Confirm "Close others"** — ask "Close N tabs?" before the tab menu's Close
+  others. On by default.
+- **Confirm closing a connected tab** — ask before closing a tab whose session is
+  still running (ended or disconnected tabs always close right away). On by
+  default.
 
 ### Vault
 - **Automatic vault backup** — enable, set frequency (days) and destination

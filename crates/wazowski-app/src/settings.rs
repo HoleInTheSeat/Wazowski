@@ -88,8 +88,17 @@ pub struct Settings {
     pub new_tab_placement: NewTabPlacement,
     /// Whether the dark theme is active. Persisted so the chosen theme is restored
     /// on the next launch instead of following the OS theme.
+    /// Legacy theme flag (before named themes); still written, so an older
+    /// Wazowski keeps a matching light/dark look. `theme` takes precedence.
     #[serde(default = "default_dark_mode")]
     pub dark_mode: bool,
+    /// Name of the active theme (built-in or custom). `None` in settings files
+    /// from before themes existed: then `dark_mode` picks Dark or Light.
+    #[serde(default)]
+    pub theme: Option<String>,
+    /// User-made themes (Settings → Appearance).
+    #[serde(default)]
+    pub custom_themes: Vec<crate::theme::Theme>,
     pub vault_backup: VaultBackup,
     /// Ids of recently connected sessions, most recent first (for the launcher).
     #[serde(default)]
@@ -134,6 +143,13 @@ pub struct Settings {
     /// that tab instead of opening a second connection. Off by default.
     #[serde(default)]
     pub reuse_session_tab: bool,
+    /// Ask before closing a tab whose session is still running (a disconnected
+    /// or exited tab always closes right away). On by default.
+    #[serde(default = "default_true")]
+    pub confirm_close_live_tab: bool,
+    /// Ask before "Close others" closes the other tabs. On by default.
+    #[serde(default = "default_true")]
+    pub confirm_close_others: bool,
     /// Check GitHub for a new release automatically: at startup and then every
     /// few hours. On by default; turning it off makes no network requests until
     /// the user picks "Check for updates…".
@@ -164,6 +180,22 @@ pub fn clamp_ui_scale(scale: f32) -> f32 {
     scale.clamp(0.5, 3.0)
 }
 
+impl Settings {
+    /// The active theme's name (migrating the old light/dark flag).
+    pub fn theme_name(&self) -> &str {
+        match &self.theme {
+            Some(name) => name,
+            None if self.dark_mode => crate::theme::DARK,
+            None => crate::theme::LIGHT,
+        }
+    }
+
+    /// The active theme, resolved among built-ins and custom themes.
+    pub fn active_theme(&self) -> crate::theme::Theme {
+        crate::theme::find(self.theme_name(), &self.custom_themes)
+    }
+}
+
 fn default_dark_mode() -> bool {
     true
 }
@@ -179,6 +211,8 @@ impl Default for Settings {
             startup_tab: StartupTab::default(),
             new_tab_placement: NewTabPlacement::default(),
             dark_mode: default_dark_mode(),
+            theme: None,
+            custom_themes: Vec::new(),
             vault_backup: VaultBackup::default(),
             recent: Vec::new(),
             terminal_font_size: default_font_size(),
@@ -192,6 +226,8 @@ impl Default for Settings {
             window_size: None,
             window_pos: None,
             reuse_session_tab: false,
+            confirm_close_live_tab: true,
+            confirm_close_others: true,
             auto_update_check: true,
             update_alerts: true,
             ignored_update_version: None,
@@ -305,6 +341,25 @@ mod tests {
 
         // An older settings file without the field loads as the default (dark).
         fs::write(&path, "allow_multiple_instances = false\n").unwrap();
-        assert!(Settings::load(path).unwrap().dark_mode);
+        assert!(Settings::load(path.clone()).unwrap().dark_mode);
+    }
+
+    #[test]
+    fn theme_migrates_from_dark_mode_and_persists_custom_themes() {
+        use crate::theme;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        // A pre-themes file picks Dark or Light from the old flag.
+        fs::write(&path, "dark_mode = false\n").unwrap();
+        assert_eq!(Settings::load(path.clone()).unwrap().theme_name(), theme::LIGHT);
+        assert_eq!(Settings::default().theme_name(), theme::DARK);
+
+        let mut s = Settings::default().with_path(path.clone());
+        s.custom_themes.push(theme::find(theme::MIDNIGHT, &[]).renamed("Mine".into()));
+        s.theme = Some("Mine".into());
+        s.save().unwrap();
+        let back = Settings::load(path).unwrap();
+        assert_eq!(back.theme_name(), "Mine");
+        assert_eq!(back.active_theme().accent, theme::find(theme::MIDNIGHT, &[]).accent);
     }
 }

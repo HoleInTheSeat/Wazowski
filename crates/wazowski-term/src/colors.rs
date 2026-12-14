@@ -3,7 +3,7 @@ use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
 use egui::Color32;
 
 /// Colors used when the running program hasn't overridden them.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Palette {
     /// The 16 ANSI colors: 8 normal followed by 8 bright.
     pub ansi: [Color32; 16],

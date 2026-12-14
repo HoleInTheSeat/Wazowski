@@ -9,13 +9,17 @@ and serial console runs in one.
 - The **+** button on the tab strip opens a new **local shell** tab
   (`Ctrl+Shift+T`).
 - Switch tabs with `Ctrl+PageUp` / `Ctrl+PageDown`, or click them.
-- Close a tab with its `×`, or `Ctrl+Shift+W`.
+- Close a tab with its `×`, or `Ctrl+Shift+W`. A tab whose session is still
+  running asks first (turn this off in Settings → Tabs); an ended or
+  disconnected tab closes right away.
+- Middle-click a tab to duplicate it.
 - Where new tabs appear (far right, next to current, or only duplicates next to
   current) is configurable — see [Settings](settings-and-backup.md).
 
 **Tab right-click menu** includes:
 
-- **Duplicate** the tab's session.
+- **Close others** — close every other tab (asks "Close N tabs?" first).
+- **Duplicate** the tab's session (or middle-click the tab).
 - **Save output…** — write the tab's current scrollback to a text file.
 - **Print output** — send the scrollback to a printer (needs `lp`/`lpr`/CUPS).
 

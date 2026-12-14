@@ -37,6 +37,8 @@ pub struct TerminalView<'a> {
     paste_shortcut: Option<KeyboardShortcut>,
     search: Option<SearchQuery>,
     highlights: &'a [(regex::Regex, Color32)],
+    palette: Option<&'a Palette>,
+    transparent: bool,
 }
 
 /// A find query to highlight on the terminal's visible screen.
@@ -82,7 +84,29 @@ impl<'a> TerminalView<'a> {
             paste_shortcut: None,
             search: None,
             highlights: &[],
+            palette: None,
+            transparent: false,
         }
+    }
+
+    /// Default colors (the app's theme). Programs can still override them.
+    pub fn palette(mut self, palette: &'a Palette) -> Self {
+        self.palette = Some(palette);
+        self
+    }
+
+    /// Don't paint the background color, so whatever the caller drew under
+    /// the terminal (e.g. a background image) shows through. Cells with an
+    /// explicit background color are still painted.
+    pub fn transparent_background(mut self, transparent: bool) -> Self {
+        self.transparent = transparent;
+        self
+    }
+
+    /// Font family to draw with (must be registered with egui).
+    pub fn font_family(mut self, family: egui::FontFamily) -> Self {
+        self.font.family = family;
+        self
     }
 
     /// An extra shortcut that pastes the clipboard (e.g. Shift+Insert).
@@ -116,7 +140,12 @@ impl<'a> TerminalView<'a> {
     }
 
     pub fn show(self, ui: &mut Ui) -> Response {
-        let Self { terminal: t, font, interactive, paste_shortcut, search, highlights } = self;
+        let Self { terminal: t, font, interactive, paste_shortcut, search, highlights, palette, transparent } = self;
+        if let Some(p) = palette
+            && t.palette != *p
+        {
+            t.palette = p.clone();
+        }
         t.process(ui.ctx());
 
         let rect = ui.available_rect_before_wrap();
@@ -146,7 +175,7 @@ impl<'a> TerminalView<'a> {
             if response.has_focus() {
                 response.surrender_focus();
             }
-            paint(ui, t, rect, &grid, &font, false, search.as_ref(), highlights);
+            paint(ui, t, rect, &grid, &font, false, transparent, search.as_ref(), highlights);
             return response;
         }
 
@@ -169,7 +198,7 @@ impl<'a> TerminalView<'a> {
         }
         let drop_hover = handle_file_drop(ui, t, rect, focused, &response);
 
-        paint(ui, t, rect, &grid, &font, focused, search.as_ref(), highlights);
+        paint(ui, t, rect, &grid, &font, focused, transparent, search.as_ref(), highlights);
         if drop_hover {
             let color = ui.visuals().selection.stroke.color;
             ui.painter().rect_stroke(rect.shrink(1.0), 2.0, Stroke::new(2.0, color), StrokeKind::Inside);
@@ -469,13 +498,16 @@ fn paint(
     grid: &Grid,
     font: &FontId,
     focused: bool,
+    transparent: bool,
     search: Option<&SearchQuery>,
     highlights: &[(regex::Regex, Color32)],
 ) {
     let painter = ui.painter_at(rect);
     let highlight_cache = &mut t.highlight_cache;
     let palette = &t.palette;
-    painter.rect_filled(rect, 0.0, palette.background);
+    if !transparent {
+        painter.rect_filled(rect, 0.0, palette.background);
+    }
 
     let content = t.term.renderable_content();
     let colors = content.colors;

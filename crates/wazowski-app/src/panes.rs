@@ -440,6 +440,7 @@ impl Panes {
         action: &mut Option<PaneAction>,
         focus_request: bool,
         paste_shortcut: Option<egui::KeyboardShortcut>,
+        look: TermLook<'_>,
     ) -> ShowResult {
         let area = ui.available_rect_before_wrap();
         let multi = self.count() > 1;
@@ -464,6 +465,7 @@ impl Panes {
                     action,
                     focus_request,
                     paste_shortcut,
+                    look,
                     clicked: &mut clicked,
                 },
                 ui,
@@ -485,6 +487,15 @@ pub struct ShowResult {
 }
 
 /// Shared state threaded through the recursive render.
+/// Theme-driven terminal appearance.
+#[derive(Clone, Copy)]
+pub struct TermLook<'a> {
+    /// Default terminal colors.
+    pub palette: &'a wazowski_term::Palette,
+    /// The caller painted the background (color + image) already.
+    pub transparent: bool,
+}
+
 struct Ctx<'a> {
     interactive: bool,
     broadcast_active: bool,
@@ -504,6 +515,7 @@ struct Ctx<'a> {
     focus_request: bool,
     /// Extra shortcut that pastes into the focused terminal (Shift+Insert).
     paste_shortcut: Option<egui::KeyboardShortcut>,
+    look: TermLook<'a>,
     /// Set when the user clicks/drags into a terminal this frame (so the app can
     /// take keyboard focus away from the sessions tree).
     clicked: &'a mut bool,
@@ -526,6 +538,7 @@ impl Ctx<'_> {
             action: self.action,
             focus_request: self.focus_request,
             paste_shortcut: self.paste_shortcut,
+            look: self.look,
             clicked: self.clicked,
         }
     }
@@ -555,6 +568,9 @@ fn show_pane(mut cx: Ctx, ui: &mut Ui, pane: &mut Pane, area: Rect) {
                         .font_size(cx.font_size)
                         .highlights(cx.highlights)
                         .paste_shortcut(cx.paste_shortcut)
+                        .palette(cx.look.palette)
+                        .transparent_background(cx.look.transparent)
+                        .font_family(crate::theme::terminal_family())
                         .show(ui)
                 })
                 .inner;

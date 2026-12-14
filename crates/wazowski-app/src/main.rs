@@ -2,6 +2,7 @@
 
 mod app;
 mod backup;
+mod bg_image;
 mod conn_log;
 mod connect;
 mod dialogs;
@@ -19,6 +20,7 @@ mod settings;
 mod sftp_ui;
 mod smb_ui;
 mod sources;
+mod theme;
 mod servers_ui;
 mod update;
 mod uri;

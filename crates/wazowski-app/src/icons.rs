@@ -30,6 +30,7 @@ pub const SQUARE: &str = "\u{e45e}"; // maximize / restore
 pub const X: &str = "\u{e4f6}"; // close
 pub const SUN: &str = "\u{e472}"; // light theme
 pub const MOON: &str = "\u{e330}"; // dark theme
+pub const PALETTE: &str = "\u{e6c8}"; // theme picker
 pub const LIST: &str = "\u{e2f0}"; // menu
 pub const PLUS: &str = "\u{e3d4}"; // new / add
 pub const LINK: &str = "\u{e2e6}"; // add shared source

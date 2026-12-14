@@ -40,6 +40,16 @@ pub fn error_color(ui: &Ui) -> egui::Color32 {
     }
 }
 
+/// The color for warning text: light yellow on dark themes, a dark amber on
+/// light ones (light yellow is unreadable on a light background).
+pub fn warn_color(ui: &Ui) -> egui::Color32 {
+    if ui.visuals().dark_mode {
+        egui::Color32::LIGHT_YELLOW
+    } else {
+        egui::Color32::from_rgb(150, 95, 0)
+    }
+}
+
 /// An inline error message in the shared error color.
 pub fn error_label(ui: &mut Ui, text: &str) -> egui::Response {
     let color = error_color(ui);
