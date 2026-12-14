@@ -3,6 +3,7 @@
 use super::{App, RichText};
 use crate::dialogs::{self, Choice};
 use crate::jobs::{Job, JobState};
+use crate::theme_images;
 use crate::theme::{self, Anchor, BgImage, FontChoice, ImageFit, Rgb, Theme};
 use eframe::egui;
 
@@ -53,6 +54,13 @@ impl App {
             [&theme.terminal_image, &theme.sidebar_image].into_iter().flatten().map(|i| i.path.as_path()).collect();
         self.bg_images.retain(&keep);
         self.theme = theme;
+    }
+
+    /// Removes stored images no custom theme uses any more.
+    fn cleanup_theme_images(&self) {
+        if let Some(dir) = self.settings.theme_images_dir() {
+            theme_images::cleanup(&self.settings.custom_themes, &dir);
+        }
     }
 
     /// Every theme name in use (built-in and custom).
@@ -109,6 +117,7 @@ impl App {
         if self.appearance.unsaved && !ui.input(|i| i.pointer.any_down()) {
             self.appearance.unsaved = false;
             self.save_settings_or_report();
+            self.cleanup_theme_images();
         }
 
         // ── Theme picker and actions ─────────────────────────────────────
@@ -136,10 +145,10 @@ impl App {
                 self.appearance.confirm_delete = true;
             }
             ui.separator();
-            if ui.button("Import…").on_hover_text("Load a theme from a .toml file").clicked() {
+            if ui.button("Import…").on_hover_text("Load a theme from a .wztheme file").clicked() {
                 self.import_theme(&ctx);
             }
-            if ui.button("Export…").on_hover_text("Save this theme to a .toml file to share it").clicked() {
+            if ui.button("Export…").on_hover_text("Save this theme, with its images, to a .wztheme file to share it").clicked() {
                 self.export_theme();
             }
         });
@@ -180,7 +189,8 @@ impl App {
             }
         });
         ui.checkbox(&mut t.monospace_ui, "Monospace interface font");
-        image_editor(ui, "sidebar-image", "Side panel image:", &mut t.sidebar_image, &mut self.error);
+        let images_dir = self.settings.theme_images_dir();
+        image_editor(ui, "sidebar-image", "Side panel image:", &mut t.sidebar_image, images_dir.as_deref(), &mut self.error);
         ui.checkbox(&mut t.digital_rain, "Digital rain on the empty screen");
 
         ui.add_space(10.0);
@@ -209,7 +219,7 @@ impl App {
                 ui.end_row();
             }
         });
-        image_editor(ui, "terminal-image", "Background image:", &mut t.terminal_image, &mut self.error);
+        image_editor(ui, "terminal-image", "Background image:", &mut t.terminal_image, images_dir.as_deref(), &mut self.error);
         if t.terminal_image.is_some() {
             ui.checkbox(&mut t.welcome_image, "Also show it on the welcome screen (no tabs open)");
         }
@@ -330,18 +340,25 @@ impl App {
                     self.appearance.confirm_delete = false;
                     self.settings.custom_themes.retain(|t| t.name != name);
                     self.set_theme(ctx, theme::DARK.into());
+                    self.cleanup_theme_images();
                 }
             }
         }
     }
 
     fn import_theme(&mut self, ctx: &egui::Context) {
-        let Some(path) = rfd::FileDialog::new().add_filter("Theme", &["toml"]).pick_file() else { return };
-        let parsed = std::fs::read_to_string(&path)
-            .map_err(|e| e.to_string())
-            .and_then(|text| toml::from_str::<Theme>(&text).map_err(|e| e.to_string()));
-        match parsed {
-            Ok(t) => {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Wazowski theme", &[theme_images::EXTENSION, "toml"])
+            .pick_file()
+        else {
+            return;
+        };
+        let Some(dir) = self.settings.theme_images_dir() else {
+            self.error = Some("Could not find the config folder to store theme images in.".into());
+            return;
+        };
+        match theme_images::import(&path, &dir) {
+            Ok((t, warnings)) => {
                 let base = if t.name.trim().is_empty() {
                     path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or("Imported".into())
                 } else {
@@ -350,21 +367,25 @@ impl App {
                 let name = self.unique_theme_name(&base);
                 self.settings.custom_themes.push(t.renamed(name.clone()));
                 self.set_theme(ctx, name);
+                if !warnings.is_empty() {
+                    self.error = Some(format!("Imported the theme, but: {}", warnings.join(" ")));
+                }
             }
             Err(e) => self.error = Some(format!("Could not import {}: {e}", path.display())),
         }
     }
 
+    /// Exports the active theme, with its images, as one `.wztheme` file.
     fn export_theme(&mut self) {
-        let file = format!("{}.toml", self.theme.name);
-        let Some(path) = rfd::FileDialog::new().add_filter("Theme", &["toml"]).set_file_name(file).save_file()
+        let file = format!("{}.{}", self.theme.name, theme_images::EXTENSION);
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Wazowski theme", &[theme_images::EXTENSION])
+            .set_file_name(file)
+            .save_file()
         else {
             return;
         };
-        let result = toml::to_string_pretty(&self.theme)
-            .map_err(|e| e.to_string())
-            .and_then(|text| std::fs::write(&path, text).map_err(|e| e.to_string()));
-        if let Err(e) = result {
+        if let Err(e) = theme_images::export(&self.theme, &path) {
             self.error = Some(format!("Could not export the theme: {e}"));
         }
     }
@@ -381,29 +402,45 @@ impl EmptyFonts for Option<Vec<FontChoice>> {
 }
 
 /// Picks, adjusts or clears a background image (static or animated).
-fn image_editor(ui: &mut egui::Ui, id: &str, label: &str, image: &mut Option<BgImage>, error: &mut Option<String>) {
+/// A chosen image is copied into Wazowski's theme-images folder (`store`), so
+/// the theme doesn't depend on the original file and can be exported with it.
+fn image_editor(
+    ui: &mut egui::Ui,
+    id: &str,
+    label: &str,
+    image: &mut Option<BgImage>,
+    store: Option<&std::path::Path>,
+    error: &mut Option<String>,
+) {
     ui.horizontal(|ui| {
         ui.label(label);
-        let name = image
-            .as_ref()
-            .and_then(|i| i.path.file_name())
-            .map_or("None".to_owned(), |n| n.to_string_lossy().into_owned());
-        let shown = ui.label(RichText::new(name).monospace());
-        if let Some(img) = image.as_ref() {
-            shown.on_hover_text(img.path.display().to_string());
-        }
+        // Stored copies have content-hash names, so show the format and size.
+        let name = match image.as_ref() {
+            None => "None".to_owned(),
+            Some(img) => {
+                let ext = img.path.extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default();
+                match std::fs::metadata(&img.path) {
+                    Ok(m) => format!("{ext} image, {}", crate::file_list::human_size(m.len())),
+                    Err(_) => "Missing image".to_owned(),
+                }
+            }
+        };
+        ui.label(RichText::new(name).weak());
         if ui.button("Choose…").on_hover_text("PNG, JPEG, BMP, WebP, or an animated GIF/WebP/APNG").clicked()
             && let Some(path) = rfd::FileDialog::new()
                 .add_filter("Images", &["png", "jpg", "jpeg", "gif", "webp", "bmp", "apng"])
                 .pick_file()
         {
-            if path.is_file() {
-                match image {
+            let stored = match store {
+                Some(dir) => theme_images::store_file(dir, &path),
+                None => Err("could not find the config folder to store it in".into()),
+            };
+            match stored {
+                Ok(path) => match image {
                     Some(img) => img.path = path,
                     None => *image = Some(BgImage::new(path)),
-                }
-            } else {
-                *error = Some(format!("{} is not a file.", path.display()));
+                },
+                Err(e) => *error = Some(format!("Could not use that image: {e}")),
             }
         }
         if image.is_some() && ui.button("Clear").clicked() {

@@ -190,6 +190,12 @@ impl Settings {
         }
     }
 
+    /// Where custom themes' images are stored (next to the settings file).
+    pub fn theme_images_dir(&self) -> Option<PathBuf> {
+        let path = self.path.clone().or_else(|| Self::default_path().ok())?;
+        Some(path.parent()?.join("theme-images"))
+    }
+
     /// The active theme, resolved among built-ins and custom themes.
     pub fn active_theme(&self) -> crate::theme::Theme {
         crate::theme::find(self.theme_name(), &self.custom_themes)

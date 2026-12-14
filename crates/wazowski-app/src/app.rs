@@ -1852,7 +1852,14 @@ impl App {
             .unwrap_or_else(|_| Keymap::defaults());
         let macros =
             MacroStore::default_path().and_then(MacroStore::load).unwrap_or_else(|_| MacroStore::empty());
-        let settings = Settings::load_or_default();
+        let mut settings = Settings::load_or_default();
+        // Custom themes made before images were stored in Wazowski's own folder
+        // still point at files elsewhere: copy those in.
+        if let Some(dir) = settings.theme_images_dir()
+            && crate::theme_images::adopt(&mut settings.custom_themes, &dir)
+        {
+            let _ = settings.save();
+        }
         // Captured before `settings` is moved into the struct below.
         let theme = settings.active_theme();
 

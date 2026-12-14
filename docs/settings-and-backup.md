@@ -27,7 +27,9 @@ plain TOML files in your config dir (`~/.config/wazowski/` on Linux).
   the title bar switches themes quickly. Your choice is remembered between launches.
 - **Custom themes** — change anything on this page and a built-in theme is saved
   as a custom copy (e.g. "Dark custom"). Custom themes can be duplicated, renamed,
-  deleted, and exported/imported as `.toml` files to share.
+  deleted, and exported/imported as `.wztheme` files to share — the export
+  includes the theme's images, so it's one self-contained file. A plain theme
+  `.toml` also imports (images it points to are copied in if those files exist).
   - *Interface:* dark/light base, accent, background, surface (dialogs and menus),
     input fields and text colors; monospace interface font; digital rain.
   - *Side panel image* and terminal *Background image* — static (PNG, JPEG, BMP,
@@ -35,8 +37,10 @@ plain TOML files in your config dir (`~/.config/wazowski/` on Linux).
     and how it fills the area: fill/crop, fit, stretch, tile, or **position &
     size** (one of nine spots, sized as a share of the background that scales with
     the window). The terminal image can also show on the welcome screen, under the
-    digital rain if that's on. An exported theme stores the image's path, not the
-    image.
+    digital rain if that's on. A chosen image is **copied** into the
+    `theme-images/` folder in the config dir, so moving or deleting the original
+    doesn't break the theme; copies no theme uses are removed automatically.
+    Images up to 50 MB each.
   - *Terminal:* font (any installed monospace font, or a font file), text,
     background, cursor and selection colors, and the 16 terminal colors, with a
     live preview.

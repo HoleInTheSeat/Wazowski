@@ -21,6 +21,7 @@ mod sftp_ui;
 mod smb_ui;
 mod sources;
 mod theme;
+mod theme_images;
 mod servers_ui;
 mod update;
 mod uri;
