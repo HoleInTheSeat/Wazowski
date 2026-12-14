@@ -84,6 +84,9 @@ pub enum InstallKind {
     /// Installed from our RPM (the running exe is owned by the `wazowski` package):
     /// download the new `.rpm` and install it with an admin prompt (`pkexec`).
     /// `PathBuf` is the exe, for relaunch.
+    // Only detected on Linux (see `install_kind`), so it's never constructed in
+    // Windows/macOS builds; that's expected, not dead code.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Rpm(PathBuf),
     /// Owned by a package manager we can't drive (apt/…): update out-of-band.
     Managed,
