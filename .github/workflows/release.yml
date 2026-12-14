@@ -275,5 +275,11 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           files: artifacts/**/*
+          # A fresh tag push (a new release, or a re-cut) is run attempt 1 and
+          # replaces every file. Re-running failed jobs (e.g. backfilling the
+          # macOS build) is attempt 2+: only missing files are added, so the
+          # existing ones keep their download counts (a replaced file restarts
+          # at 0).
+          overwrite_files: ${{ github.run_attempt == '1' }}
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}

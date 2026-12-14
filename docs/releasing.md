@@ -121,14 +121,14 @@ gh run list --workflow release.yml --limit 5
 gh run rerun <run-id> --failed
 ```
 
-When `package-macos` succeeds, download its artifact bundle and attach everything
-to the release (or re-run the whole workflow for the tag so the publish job
-re-collects it):
+When `package-macos` succeeds, the re-run also re-runs the publish job, which
+adds the macOS `.dmg` and binary to the existing release. A re-run (run attempt
+2+) only **adds missing files**: the Linux/Windows files already published are
+left alone, so their download counts survive. (Replacing a release file resets
+its download count to 0.)
 
-```sh
-gh run download <run-id> -n wazowski-macos -D /tmp/macos
-gh release upload <tag> /tmp/macos/* --clobber   # the .dmg and the raw binary
-```
+A **re-cut** (moving the tag to a new commit and pushing it) starts a fresh run
+(attempt 1), which **replaces** every file with the new build, as it should.
 
 ### Caching
 
