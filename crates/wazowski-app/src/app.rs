@@ -1428,6 +1428,9 @@ pub struct App {
     term_palette: wazowski_term::Palette,
     /// Loaded theme background images (terminal area, side panel).
     bg_images: crate::bg_image::BgImages,
+    /// The side panel's size last frame, in screen pixels (shown next to the
+    /// side-panel image setting, to help make images that fit).
+    sidebar_px: egui::Vec2,
     /// Settings → Appearance state: the system font scan and unsaved edits.
     appearance: AppearanceState,
     /// Terminal highlight rules (regex → color).
@@ -1541,7 +1544,6 @@ pub struct App {
     filter_keybinds: String,
     /// Natural width (points) of the current left pane's list content, measured
     /// each frame so the pane can auto-size to it (clamped to a min/max).
-    pane_content_w: f32,
     /// The exact width (points) the left panel was given this frame, so the pane
     /// content can measure the chrome around it.
     panel_w: f32,
@@ -1914,6 +1916,7 @@ impl App {
             serial_ports_job: Some(jobs::spawn_job(sorted_serial_devices)),
             term_palette: theme.terminal.palette(),
             bg_images: Default::default(),
+            sidebar_px: egui::Vec2::ZERO,
             theme,
             appearance: AppearanceState::default(),
             highlights: HighlightStore::load_or_default(),
@@ -1966,7 +1969,6 @@ impl App {
             tmux_remote_last: None,
             filter_keybinds: String::new(),
             paste_pw_master: None,
-            pane_content_w: 180.0,
             panel_w: 240.0,
             pane_chrome: 58.0,
             rail_w: 40.0,
@@ -5409,7 +5411,7 @@ impl App {
 
     /// The Settings view's left pane: the category selector.
     fn sidebar_settings_categories(&mut self, ui: &mut egui::Ui) {
-        let header_w = ui.heading("Settings").rect.width();
+        ui.heading("Settings");
         let focus = std::mem::take(&mut self.focus_filter);
         filter_box(ui, &mut self.filter_settings, focus);
         ui.separator();
@@ -5439,19 +5441,18 @@ impl App {
             self.settings_category = first;
         }
         let category = &mut self.settings_category;
-        let w = pane_scroll(ui, |ui| {
+        pane_scroll(ui, |ui| {
             for (cat, label) in all {
                 if matches(cat, label) {
                     ui.selectable_value(category, cat, label);
                 }
             }
         });
-        self.pane_content_w = w.max(header_w);
     }
 
     /// The Tools view's left pane: server/network/host tool categories.
     fn sidebar_tools(&mut self, ui: &mut egui::Ui) {
-        let header_w = ui.heading("Tools").rect.width();
+        ui.heading("Tools");
         let focus = std::mem::take(&mut self.focus_filter);
         filter_box(ui, &mut self.filter_tools, focus);
         ui.separator();
@@ -5485,7 +5486,7 @@ impl App {
                 ],
             ),
         ];
-        let w = pane_scroll(ui, |ui| {
+        pane_scroll(ui, |ui| {
             for (category, items) in categories {
                 let matches: Vec<_> = items
                     .iter()
@@ -5504,7 +5505,6 @@ impl App {
                 ui.add_space(6.0);
             }
         });
-        self.pane_content_w = w.max(header_w);
     }
 
     /// The tmux pane: live tmux sessions grouped into **Local** (this machine)
@@ -5532,16 +5532,12 @@ impl App {
         ctx.request_repaint_after(interval);
 
         let mut action: Option<TmuxAction> = None;
-        let header_w = ui
-            .horizontal(|ui| {
+        ui.horizontal(|ui| {
                 ui.heading("tmux");
                 if ui.small_button(icons::SYNC).on_hover_text("Refresh").clicked() {
                     action = Some(TmuxAction::Refresh);
                 }
-            })
-            .response
-            .rect
-            .width();
+            });
         let focus = std::mem::take(&mut self.focus_filter);
         filter_box(ui, &mut self.filter_tmux, focus);
         ui.separator();
@@ -5563,7 +5559,7 @@ impl App {
         let remote_loading = self.tmux_remote_job.is_some() && self.tmux_remote.is_empty();
         let remote = filter(&self.tmux_remote);
 
-        let w = pane_scroll(ui, |ui| {
+        pane_scroll(ui, |ui| {
             egui::CollapsingHeader::new(RichText::new("Local").strong())
                 .default_open(true)
                 .show(ui, |ui| {
@@ -5634,7 +5630,6 @@ impl App {
                     }
                 });
         });
-        self.pane_content_w = w.max(header_w);
 
         match action {
             Some(TmuxAction::Attach(TmuxScope::Local, name)) => self.open_tmux_attach(&name, ctx),
@@ -5671,8 +5666,7 @@ impl App {
         // credential list below, so measure it and feed it into the pane's
         // auto-width — otherwise a short/empty list sizes the pane too narrow and
         // clips the trailing buttons (e.g. Delete vault).
-        let header_w = ui
-            .horizontal(|ui| {
+        ui.horizontal(|ui| {
                 ui.heading("Vault");
             if unlocked
                 && ui.small_button(icons::PLUS).on_hover_text("New credential").clicked()
@@ -5690,10 +5684,7 @@ impl App {
                     delete = true;
                 }
             }
-            })
-            .response
-            .rect
-            .width();
+            });
         if new_credential {
             self.vault_selected = None;
             self.vault_form = Some(SecretForm::new());
@@ -5715,9 +5706,6 @@ impl App {
             filter_box(ui, &mut self.filter_vault, focus);
         }
         ui.separator();
-        // Baseline the pane width on the header so the buttons never clip, even in
-        // the Absent/Locked states below that don't measure a list.
-        self.pane_content_w = header_w;
         match &self.vault {
             VaultState::Absent => {
                 ui.label(RichText::new("No vault yet.").weak());
@@ -5771,7 +5759,7 @@ impl App {
         }
         let mut act: Option<RowAct> = None;
         let selected_id = self.vault_selected.clone();
-        let w = pane_scroll(ui, |ui| {
+        pane_scroll(ui, |ui| {
             if passwords.is_empty() && keys.is_empty() && tokens.is_empty() {
                 let msg = if needle.is_empty() {
                     format!("No credentials yet. Click {} to add one.", icons::PLUS)
@@ -5825,7 +5813,6 @@ impl App {
                 }
             }
         });
-        self.pane_content_w = w.max(header_w);
         match act {
             Some(RowAct::Open(id)) => self.select_credential(&id),
             Some(RowAct::Duplicate(id)) => self.duplicate_credential(&id),
@@ -5946,21 +5933,18 @@ impl App {
             Some(p) => format!("Files ({p})"),
             None => "Files".to_owned(),
         };
-        let header_w = ui.heading(title).rect.width();
+        ui.heading(title);
         filter_box(ui, &mut self.filter_files, focus);
         ui.separator();
         // No session to browse leaves the body empty and lets the pane shrink.
-        let mut measured = 0.0;
         if let Some(files) = self.tabs.get_mut(self.active).and_then(Tab::remote_files_mut) {
             files.view_mut().set_highlight(&self.filter_files);
-            measured = files.ui(ui, ctx);
+            files.ui(ui, ctx);
         }
-        self.pane_content_w = measured.max(header_w);
     }
 
     fn sidebar_sessions(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let header_w = ui
-            .horizontal(|ui| {
+        ui.horizontal(|ui| {
                 ui.heading("Sessions");
                 if ui.small_button(icons::PLUS).on_hover_text("New session").clicked() {
                     self.dialog = Dialog::EditSession(SessionForm::new());
@@ -5972,10 +5956,7 @@ impl App {
                 {
                     self.dialog = Dialog::AddSource(AddSourceForm::default());
                 }
-            })
-            .response
-            .rect
-            .width();
+            });
         let focus = std::mem::take(&mut self.focus_filter);
         filter_box(ui, &mut self.filter_sessions, focus);
 
@@ -6026,16 +6007,14 @@ impl App {
             });
 
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-            let w = pane_scroll(ui, |ui| self.session_tree(ui, ctx));
-            self.pane_content_w = w.max(header_w);
+            pane_scroll(ui, |ui| self.session_tree(ui, ctx));
         });
     }
 
     /// The Macros view: a list of macros to run (double-click) or manage.
     fn sidebar_macros(&mut self, ui: &mut egui::Ui) {
         let mut act: Option<MacroAct> = None;
-        let header_w = ui
-            .horizontal(|ui| {
+        ui.horizontal(|ui| {
                 ui.heading("Macros");
                 if ui.small_button(icons::PLUS).on_hover_text("New macro").clicked() {
                     act = Some(MacroAct::New(String::new()));
@@ -6049,10 +6028,7 @@ impl App {
                 if ui.small_button(icons::EXPORT).on_hover_text("Export macros…").clicked() {
                     act = Some(MacroAct::Export);
                 }
-            })
-            .response
-            .rect
-            .width();
+            });
         let focus = std::mem::take(&mut self.focus_filter);
         filter_box(ui, &mut self.filter_macros, focus);
         ui.separator();
@@ -6084,7 +6060,7 @@ impl App {
             folder_sel: &self.macro_folder_sel,
             folders: &folders,
         };
-        let w = pane_scroll(ui, |ui| {
+        pane_scroll(ui, |ui| {
             if empty_store && folders.is_empty() {
                 ui.label(RichText::new("No macros yet. Click + to add one.").weak());
             }
@@ -6111,7 +6087,6 @@ impl App {
                     });
             }
         });
-        self.pane_content_w = w.max(header_w);
 
         match act {
             Some(MacroAct::Run(i, target)) => {
@@ -14011,16 +13986,15 @@ impl eframe::App for App {
             // the collapsed icon has equal padding left and right.
             left.resizable(false).exact_size(self.rail_w + 16.0)
         } else {
-            // Size to the content plus the *measured* chrome (rail + separator +
-            // frame margins), which the pane records each frame — so the content
-            // area ends up exactly as wide as its content and nothing clips.
-            const MIN_W: f32 = 200.0;
-            const MAX_W: f32 = 480.0;
-            let w = (self.pane_content_w + self.pane_chrome).clamp(MIN_W, MAX_W);
+            // A fixed content width (fits the widest pane, tmux) plus the
+            // *measured* chrome (rail + separator + frame margins), so every view
+            // has the same width — and a side-panel image always gets the same
+            // shape. Wider content scrolls horizontally.
+            let w = SIDEBAR_CONTENT_W + self.pane_chrome;
             self.panel_w = w;
             left.resizable(false).exact_size(w)
         };
-        left.show(ui, |ui| {
+        let sidebar = left.show(ui, |ui| {
             if let Some(img) = &self.theme.sidebar_image
                 && let Some(e) = self.bg_images.paint(ui, ui.clip_rect(), img)
             {
@@ -14028,6 +14002,7 @@ impl eframe::App for App {
             }
             self.sidebar(ui, &ctx)
         });
+        self.sidebar_px = sidebar.response.rect.size() * ctx.pixels_per_point();
         egui::Panel::top("tabs").show(ui, |ui| self.tab_strip(ui));
         if let Some(error) = self.error.clone() {
             egui::Panel::bottom("error").show(ui, |ui| {
@@ -15715,13 +15690,14 @@ fn tmux_session_row(ui: &mut egui::Ui, s: &TmuxSession) -> egui::Response {
     ui.selectable_label(false, format!("    {text}")).on_hover_text(hover)
 }
 
-fn pane_scroll(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) -> f32 {
-    let out = egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+/// A side-pane body that scrolls both ways (the pane has a fixed width, so
+/// anything wider scrolls horizontally instead of wrapping).
+fn pane_scroll(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
         // Never wrap: long session/folder names extend and the pane scrolls.
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
         add(ui);
     });
-    out.content_size.x
 }
 
 fn is_modifier_key(key: Key) -> bool {
@@ -16001,6 +15977,11 @@ fn step_editor(ui: &mut egui::Ui, step: &mut Step) {
     }
 }
 
+
+/// Width (points) of the side pane's content area, the same for every view:
+/// fits the widest built-in pane (tmux's "Open an SSH tab to see its tmux
+/// sessions" under its section indent) with a little room to spare.
+const SIDEBAR_CONTENT_W: f32 = 262.0;
 
 /// The ✕ inside a tab: a small square hover box centered on the tab's
 /// midline within the slot the tab reserved for it, with the cross drawn as two

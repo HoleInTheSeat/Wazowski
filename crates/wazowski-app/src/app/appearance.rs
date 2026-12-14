@@ -191,6 +191,14 @@ impl App {
         ui.checkbox(&mut t.monospace_ui, "Monospace interface font");
         let images_dir = self.settings.theme_images_dir();
         image_editor(ui, "sidebar-image", "Side panel image:", &mut t.sidebar_image, images_dir.as_deref(), &mut self.error);
+        ui.label(
+            RichText::new(format!(
+                "The side panel is {} × {} pixels right now (its width is fixed; its height follows the window).",
+                self.sidebar_px.x.round(),
+                self.sidebar_px.y.round()
+            ))
+            .weak(),
+        );
         ui.checkbox(&mut t.digital_rain, "Digital rain on the empty screen");
 
         ui.add_space(10.0);

@@ -40,7 +40,11 @@ plain TOML files in your config dir (`~/.config/wazowski/` on Linux).
     digital rain if that's on. A chosen image is **copied** into the
     `theme-images/` folder in the config dir, so moving or deleting the original
     doesn't break the theme; copies no theme uses are removed automatically.
-    Images up to 50 MB each.
+    The side panel has a fixed width (content wider than it scrolls
+    sideways); the Appearance page shows its current size in pixels so you can
+    make images that fit. Images up to 50 MB each. Animations loop for up to 5 minutes before
+    starting over; long or high-resolution ones are decoded as they play, so they
+    don't use much memory.
   - *Terminal:* font (any installed monospace font, or a font file), text,
     background, cursor and selection colors, and the 16 terminal colors, with a
     live preview.
