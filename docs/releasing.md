@@ -103,6 +103,15 @@ fresh VM, so build jobs `actions/upload-artifact` and the publish job
 
 The asset filenames carry the tag, e.g. `wazowski-v2.5.1-linux-x86_64.rpm`.
 
+### Dependency audit
+
+CI also runs **`cargo audit`** (on every push/PR to `main` and weekly), failing
+when `Cargo.lock` contains a dependency with a known vulnerability (RustSec
+database). Fix with `cargo update -p <crate>` (use `--precise <version>` if it
+doesn't move), re-run `cargo audit` locally, and ship a patch release marked
+`[security]` if the issue affects Wazowski. "Unmaintained", "unsound" and
+"yanked" findings are warnings only.
+
 ### The macOS caveat (important)
 
 GitHub's macOS-arm64 hosted runners are frequently capacity-constrained and a run
