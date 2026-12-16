@@ -8,7 +8,7 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
-eframe = "0.37"
+eframe = "0.38"
 egui = "0.37"
 regex = "1"
 alacritty_terminal = "0.26"
